@@ -72,8 +72,8 @@
       }
     }
 
-    // 更新停用詞：加入常見的 PDF 標頭垃圾字眼
-    const EXTENDED_STOP_WORDS = new Set(['the', 'be', 'to', 'of', 'and', 'a', 'in', 'that', 'have', 'i', 'it', 'for', 'not', 'on', 'with', 'he', 'as', 'you', 'do', 'at', 'this', 'but', 'his', 'by', 'from', 'they', 'we', 'say', 'her', 'she', 'or', 'an', 'will', 'my', 'one', 'all', 'would', 'there', 'their', 'what', 'so', 'up', 'out', 'if', 'about', 'who', 'get', 'which', 'go', 'me', 'when', 'make', 'can', 'like', 'time', 'no', 'just', 'him', 'know', 'take', 'people', 'into', 'year', 'your', 'good', 'some', 'could', 'them', 'see', 'other', 'than', 'then', 'now', 'look', 'only', 'come', 'its', 'over', 'think', 'also', 'back', 'after', 'use', 'two', 'how', 'our', 'work', 'first', 'well', 'way', 'even', 'new', 'want', 'because', 'any', 'these', 'give', 'day', 'most', 'us', 'are', 'is', 'was', 'were', 'am', 'has', 'had', 'been', 'being', 'does', 'did', 'doing', 'vocabularylist', 'words', 'page']);
+    // 更新停用詞：加入常見的 PDF 標頭垃圾字眼與漏網音標碎片
+    const EXTENDED_STOP_WORDS = new Set(['the', 'be', 'to', 'of', 'and', 'a', 'in', 'that', 'have', 'i', 'it', 'for', 'not', 'on', 'with', 'he', 'as', 'you', 'do', 'at', 'this', 'but', 'his', 'by', 'from', 'they', 'we', 'say', 'her', 'she', 'or', 'an', 'will', 'my', 'one', 'all', 'would', 'there', 'their', 'what', 'so', 'up', 'out', 'if', 'about', 'who', 'get', 'which', 'go', 'me', 'when', 'make', 'can', 'like', 'time', 'no', 'just', 'him', 'know', 'take', 'people', 'into', 'year', 'your', 'good', 'some', 'could', 'them', 'see', 'other', 'than', 'then', 'now', 'look', 'only', 'come', 'its', 'over', 'think', 'also', 'back', 'after', 'use', 'two', 'how', 'our', 'work', 'first', 'well', 'way', 'even', 'new', 'want', 'because', 'any', 'these', 'give', 'day', 'most', 'us', 'are', 'is', 'was', 'were', 'am', 'has', 'had', 'been', 'being', 'does', 'did', 'doing', 'vocabularylist', 'words', 'page', 'skr', 'ses', 'pju', 'kju', 'spl', 'sep', 'pri', 'bre', 'stre', 'gre', 'dju', 'tju', 'kri', 'fra']);
 
     function App() {
       const [words, setWords] = useState([]);
@@ -334,9 +334,9 @@
             fullText = await file.text();
           }
 
-          // 核心修復：暴力移除中括號音標與無效標頭
+          // 核心修復：暴力移除中括號音標與無效標頭 (升級版跨行正則)
           let sanitizedText = fullText
-              .replace(/\[.*?\]/g, ' ') // 移除所有中括號及其內部的音標碎字
+              .replace(/\[[^\]]*\]/g, ' ') // 升級：使用 [^\]]* 完美支援跨行移除所有中括號及音標
               .replace(/VocabularyList(-\d+-\d+-\d+)?/gi, ' ') // 移除頁首
               .replace(/\b\d+\s*words\b/gi, ' ') // 移除 7400 words
               .replace(/\bp\.\d+\b/gi, ' '); // 移除 P.1, P.2 等頁碼
@@ -400,7 +400,7 @@
         const freqMap = new Map();
         
         let cleanText = safeFullText
-            .replace(/\[.*?\]/g, ' ') 
+            .replace(/\[[^\]]*\]/g, ' ') // 升級：完美跨行移除中括號
             .replace(/[\r\n]+/g, ' ')
             .replace(/\s+/g, ' ')
             .toLowerCase();
