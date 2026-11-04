@@ -72,7 +72,6 @@
       }
     }
 
-    // 更新停用詞：加入常見的 PDF 標頭垃圾字眼與漏網音標碎片
     const EXTENDED_STOP_WORDS = new Set(['the', 'be', 'to', 'of', 'and', 'a', 'in', 'that', 'have', 'i', 'it', 'for', 'not', 'on', 'with', 'he', 'as', 'you', 'do', 'at', 'this', 'but', 'his', 'by', 'from', 'they', 'we', 'say', 'her', 'she', 'or', 'an', 'will', 'my', 'one', 'all', 'would', 'there', 'their', 'what', 'so', 'up', 'out', 'if', 'about', 'who', 'get', 'which', 'go', 'me', 'when', 'make', 'can', 'like', 'time', 'no', 'just', 'him', 'know', 'take', 'people', 'into', 'year', 'your', 'good', 'some', 'could', 'them', 'see', 'other', 'than', 'then', 'now', 'look', 'only', 'come', 'its', 'over', 'think', 'also', 'back', 'after', 'use', 'two', 'how', 'our', 'work', 'first', 'well', 'way', 'even', 'new', 'want', 'because', 'any', 'these', 'give', 'day', 'most', 'us', 'are', 'is', 'was', 'were', 'am', 'has', 'had', 'been', 'being', 'does', 'did', 'doing', 'vocabularylist', 'words', 'page', 'skr', 'ses', 'pju', 'kju', 'spl', 'sep', 'pri', 'bre', 'stre', 'gre', 'dju', 'tju', 'kri', 'fra']);
 
     function App() {
@@ -123,8 +122,7 @@
       const [isAppendingMode, setIsAppendingMode] = useState(false);
 
       const [showPhraseModal, setShowPhraseModal] = useState(false);
-      const [detectedPhrases, setDetectedPhrases] = useState([]);
-      const [selectedPhrases, setSelectedPhrases] = useState([]);
+      const [detectedPhrases, setDetectedPhrases] = useState([]); // Array of { id, text, status }
       const [pendingFileText, setPendingFileText] = useState(''); 
 
       const LIST_PAGE_SIZE = 20;
@@ -336,7 +334,7 @@
 
           // 核心修復：暴力移除中括號音標與無效標頭 (升級版跨行正則)
           let sanitizedText = fullText
-              .replace(/\[[^\]]*\]/g, ' ') // 升級：使用 [^\]]* 完美支援跨行移除所有中括號及音標
+              .replace(/\[[^\]]*\]/g, ' ') // 完美支援跨行移除所有中括號及音標
               .replace(/VocabularyList(-\d+-\d+-\d+)?/gi, ' ') // 移除頁首
               .replace(/\b\d+\s*words\b/gi, ' ') // 移除 7400 words
               .replace(/\bp\.\d+\b/gi, ' '); // 移除 P.1, P.2 等頁碼
@@ -348,12 +346,13 @@
           setTimeout(() => {
               const potentialPhrases = detectPotentialPhrases(sanitizedText);
               if (potentialPhrases.length > 0) {
-                  setDetectedPhrases(potentialPhrases);
-                  setSelectedPhrases(potentialPhrases);
+                  // 轉換為可編輯的物件陣列
+                  const editablePhrases = potentialPhrases.map((p, index) => ({ id: index, text: p, status: 'keep' }));
+                  setDetectedPhrases(editablePhrases);
                   setIsParsing(false);
                   setShowPhraseModal(true);
               } else {
-                  executeFinalParse(sanitizedText, isAppending, []);
+                  executeFinalParse(sanitizedText, isAppending, [], []);
               }
           }, 100);
           
@@ -393,14 +392,21 @@
         return finalPhrases.slice(0, 45);
       };
 
-      const finalizeParsing = (fullText, existingWords = [], isManualInput = false, approvedCustomPhrases = []) => {
+      const handlePhraseModalSubmit = () => {
+          const approved = detectedPhrases.filter(p => p.status === 'keep' && p.text.trim()).map(p => p.text.trim());
+          const discarded = detectedPhrases.filter(p => p.status === 'discard' && p.text.trim()).map(p => p.text.trim());
+          setShowPhraseModal(false);
+          executeFinalParse(pendingFileText, isAppendingMode, approved, discarded);
+      };
+
+      const finalizeParsing = (fullText, existingWords = [], isManualInput = false, approvedCustomPhrases = [], discardedPhrases = []) => {
         const safeFullText = fullText || ''; 
         const existingMap = new Map(existingWords.map(w => [w.word.toLowerCase(), w]));
         let uniqueMap = new Map();
         const freqMap = new Map();
         
         let cleanText = safeFullText
-            .replace(/\[[^\]]*\]/g, ' ') // 升級：完美跨行移除中括號
+            .replace(/\[[^\]]*\]/g, ' ') 
             .replace(/[\r\n]+/g, ' ')
             .replace(/\s+/g, ' ')
             .toLowerCase();
@@ -412,6 +418,15 @@
                 freqMap.set(manualPhrase, 1);
             }
         } else {
+            // 先從文字中移除被捨棄的片語
+            discardedPhrases.forEach(phrase => {
+                if (cleanText.includes(phrase)) {
+                    const pRegex = new RegExp('\\b' + phrase.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'g');
+                    cleanText = cleanText.replace(pRegex, ' '); 
+                }
+            });
+
+            // 加入核准的片語，並從文中移除以防單字重複被算
             approvedCustomPhrases.forEach(phrase => {
                 if (cleanText.includes(phrase)) {
                     uniqueMap.set(phrase, true);
@@ -426,7 +441,6 @@
             if (wordMatches) {
                 wordMatches.forEach(w => {
                     let clean = w.trim();
-                    // 放寬長度限制為 > 1，保留雙字母單字
                     if (clean.length > 1 && !EXTENDED_STOP_WORDS.has(clean)) { 
                         uniqueMap.set(clean, true);
                         freqMap.set(clean, (freqMap.get(clean) || 0) + 1);
@@ -454,14 +468,14 @@
         return newValidWords;
       };
 
-      const executeFinalParse = (text, isAppending, approvedPhrases) => {
+      const executeFinalParse = (text, isAppending, approvedPhrases, discardedPhrases) => {
           setIsParsing(true);
           setParseStatus(isAppending ? '字庫合併中...' : '建立字庫中...');
           
           setTimeout(() => {
               try {
                   const existingList = isAppending ? words : [];
-                  const newWords = finalizeParsing(text, existingList, false, approvedPhrases);
+                  const newWords = finalizeParsing(text, existingList, false, approvedPhrases, discardedPhrases);
                   
                   if (newWords.length > 0) {
                       setWords(newWords);
@@ -484,7 +498,7 @@
          if (!initialManualInput.trim()) return;
          if (words.length > 0 && !window.confirm("這會覆蓋目前的紀錄，確定嗎？ (若要追加請到管理頁面)")) return;
          
-         const newWords = finalizeParsing(initialManualInput, [], true, []);
+         const newWords = finalizeParsing(initialManualInput, [], true, [], []);
          if (newWords.length > 0) {
             setWords(newWords);
             setInitialManualInput('');
@@ -577,7 +591,7 @@
             await Promise.allSettled(fetches);
             if (isUpdated) {
                 onUpdate({ ...currentData });
-                localStorage.setItem(cacheKey, JSON.stringify(currentData));
+                try { localStorage.setItem(cacheKey, JSON.stringify(currentData)); } catch(e) {}
             }
         }
       };
@@ -657,38 +671,45 @@
         alert("已清空單字清單（離線翻譯快取已保留）。");
       };
 
+      // 🚀 升級版：極速 10 通道並發下載
       const startPreload = async () => {
          const uncachedWords = words.filter(w => w && w.word && !localStorage.getItem(`dse_dict_cache_v5_${w.word.toLowerCase()}`));
-         if (uncachedWords.length === 0) { alert("所有翻譯皆已下載完畢！"); return; }
+         const totalWordsCount = words.length;
+         const alreadyCachedCount = totalWordsCount - uncachedWords.length;
 
-         if (!window.confirm(`準備下載 ${uncachedWords.length} 個單字的離線雙語翻譯包？`)) return;
+         if (uncachedWords.length === 0) { alert("所有翻譯皆已下載完畢！"); return; }
+         if (!window.confirm(`準備下載 ${uncachedWords.length} 個單字的離線雙語翻譯包？\n將開啟極速 10 通道引擎！`)) return;
 
          setIsPreloading(true);
          preloadRef.current = true;
-         setPreloadStats({ current: 0, total: uncachedWords.length });
+         // 💡 從已經下載的數量開始顯示
+         setPreloadStats({ current: alreadyCachedCount, total: totalWordsCount });
 
          try {
              if ('wakeLock' in navigator) wakeLockRef.current = await navigator.wakeLock.request('screen');
          } catch(e) {}
 
-         let idx = 0;
+         const CHUNK_SIZE = 10; 
          let count = 0;
-         const worker = async () => {
-             while (idx < uncachedWords.length && preloadRef.current) {
-                 const i = idx++;
-                 if (i >= uncachedWords.length) break;
-                 const wObj = uncachedWords[i];
-                 await fetchWordData(wObj.word, wObj, () => {}); 
-                 count++;
-                 setPreloadStats({ current: count, total: uncachedWords.length });
-                 await new Promise(r => setTimeout(r, 200));
-             }
-         };
 
-         await Promise.all([worker(), worker(), worker()]);
+         for (let i = 0; i < uncachedWords.length; i += CHUNK_SIZE) {
+             if (!preloadRef.current) break;
+
+             const chunk = uncachedWords.slice(i, i + CHUNK_SIZE);
+             const promises = chunk.map(wObj => fetchWordData(wObj.word, wObj, () => {}));
+             
+             await Promise.allSettled(promises);
+             
+             count += chunk.length;
+             setPreloadStats({ current: Math.min(alreadyCachedCount + count, totalWordsCount), total: totalWordsCount });
+             
+             // 💡 只有 50ms 極短緩衝，大幅提升速度
+             await new Promise(r => setTimeout(r, 50));
+         }
+
          setIsPreloading(false);
          if (wakeLockRef.current) { wakeLockRef.current.release().catch(()=>{}); wakeLockRef.current = null; }
-         alert("離線翻譯包下載完成！");
+         if (preloadRef.current) alert("離線翻譯包極速下載完成！");
       };
 
       const changeLangPreference = (e) => {
@@ -868,7 +889,7 @@
                   <div className="w-full bg-indigo-50 p-3 rounded-lg border">
                     <div className="flex justify-between text-[10px] font-bold text-indigo-700 mb-2">
                        <span>極速下載中...</span>
-                       <span>{preloadStats.current} / {preloadStats.total}</span>
+                       <span>{preloadStats.current} / {preloadStats.total} ({Math.round((preloadStats.current / preloadStats.total) * 100)}%)</span>
                     </div>
                     <button onClick={() => { preloadRef.current = false; setIsPreloading(false); }} className="w-full py-2 bg-red-50 text-red-600 border rounded-lg text-xs cursor-pointer">暫停下載</button>
                   </div>
@@ -1013,20 +1034,56 @@
             {view === 'list' && renderList()}
           </main>
 
+          {/* 💡 恢復版：可修改與捨棄的強大片語管理視窗 */}
           {showPhraseModal && (
             <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
               <div className="bg-white rounded-3xl p-6 w-full max-w-sm shadow-2xl">
                 <h3 className="text-xl font-black mb-2">🕵️ 智能短語探測</h3>
-                <p className="text-xs text-gray-500 mb-4">發現以下疑似「短語/慣用語」的組合。請勾選你想保留的項目（未勾選將被拆分為單字）：</p>
-                <div className="max-h-48 overflow-y-auto mb-4 border rounded-xl p-2 bg-gray-50 space-y-1">
+                <div className="text-[11px] text-gray-500 mb-4 leading-relaxed space-y-1">
+                  <p>發現以下疑似「短語/慣用語」。</p>
+                  <p>✅ <span className="font-bold text-green-600">打勾</span> = 視為片語；🔲 <span className="font-bold text-gray-500">不打勾</span> = 拆分成單字。<br/>
+                     ✍️ <span className="font-bold text-indigo-600">直接點擊文字框</span> 即可手動編輯片語內容！
+                  </p>
+                </div>
+                
+                <div className="max-h-60 overflow-y-auto mb-4 space-y-2 pb-1 pr-1">
                     {detectedPhrases.map(p => (
-                        <label key={p} className="flex items-center gap-2 p-1 text-xs font-bold text-gray-800 cursor-pointer hover:bg-gray-100 rounded">
-                          <input type="checkbox" checked={selectedPhrases.includes(p)} onChange={(e)=>{if(e.target.checked)setSelectedPhrases([...selectedPhrases,p]);else setSelectedPhrases(selectedPhrases.filter(x=>x!==p));}} className="cursor-pointer"/>
-                          {p}
-                        </label>
+                        <div key={p.id} className={`flex items-center gap-1.5 p-1.5 border rounded-lg shadow-sm transition-colors ${p.status === 'discard' ? 'bg-red-50 border-red-200' : p.status === 'split' ? 'bg-gray-50 border-gray-200' : 'bg-white border-indigo-200'}`}>
+                          
+                          <input 
+                            type="checkbox" 
+                            checked={p.status === 'keep'} 
+                            onChange={(e) => {
+                                const newStatus = e.target.checked ? 'keep' : 'split';
+                                setDetectedPhrases(prev => prev.map(item => item.id === p.id ? { ...item, status: newStatus } : item));
+                            }} 
+                            className="cursor-pointer ml-1 w-4 h-4"
+                            disabled={p.status === 'discard'}
+                          />
+                          
+                          <input 
+                            type="text" 
+                            value={p.text}
+                            onChange={(e) => {
+                                setDetectedPhrases(prev => prev.map(item => item.id === p.id ? { ...item, text: e.target.value } : item));
+                            }}
+                            className={`flex-1 text-xs font-bold p-1 outline-none bg-transparent ${p.status === 'discard' ? 'text-red-400 line-through' : p.status === 'split' ? 'text-gray-400' : 'text-indigo-800'}`}
+                            disabled={p.status === 'discard'}
+                          />
+                          
+                          <button 
+                            onClick={() => {
+                                const newStatus = p.status === 'discard' ? 'keep' : 'discard';
+                                setDetectedPhrases(prev => prev.map(item => item.id === p.id ? { ...item, status: newStatus } : item));
+                            }}
+                            className={`px-2 py-1.5 text-[10px] font-bold rounded-md cursor-pointer transition-colors ${p.status === 'discard' ? 'bg-red-200 text-red-700' : 'bg-gray-100 text-gray-500 hover:bg-red-100 hover:text-red-600'}`}
+                          >
+                            {p.status === 'discard' ? '↩️ 復原' : '🗑️ 捨棄'}
+                          </button>
+                        </div>
                     ))}
                 </div>
-                <button onClick={() => { setShowPhraseModal(false); executeFinalParse(pendingFileText, isAppendingMode, selectedPhrases); }} className="w-full py-3 bg-indigo-600 text-white font-bold rounded-xl text-xs cursor-pointer shadow">確認並{isAppendingMode ? '追加' : '繼續'}解析</button>
+                <button onClick={handlePhraseModalSubmit} className="w-full py-3 bg-indigo-600 text-white font-bold rounded-xl text-sm cursor-pointer shadow">確認並{isAppendingMode ? '追加' : '繼續'}解析</button>
               </div>
             </div>
           )}
