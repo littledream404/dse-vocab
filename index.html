@@ -50,11 +50,13 @@
 
     const { useState, useEffect, useRef, Component } = React;
 
-    // 💾 記憶體快取層 + IndexedDB 無上限永久資料庫（重刷頁面、暫停下載皆永久保留，翻卡 0 毫秒瞬間讀取）
+    // 💾 記憶體快取層 + IndexedDB 批次寫入佇列（徹底解決 iOS Safari 寫入卡頓與進度凍結問題）
     window.memDictCache = new Map();
 
     const idb = {
       db: null,
+      pendingWrites: new Map(),
+      flushTimer: null,
       async init() {
         if (this.db) return this.db;
         return new Promise((resolve) => {
@@ -95,14 +97,30 @@
           }
         });
       },
-      async set(key, val) {
+      set(key, val) {
         window.memDictCache.set(key, val);
+        this.pendingWrites.set(key, val);
+        if (!this.flushTimer) {
+          this.flushTimer = setTimeout(() => this.flush(), 350);
+        }
+      },
+      async flush() {
+        if (this.flushTimer) {
+          clearTimeout(this.flushTimer);
+          this.flushTimer = null;
+        }
+        if (this.pendingWrites.size === 0) return;
+        const entries = Array.from(this.pendingWrites.entries());
+        this.pendingWrites.clear();
         const database = await this.init();
         if (!database) return;
         return new Promise((resolve) => {
           try {
             const tx = database.transaction('translations', 'readwrite');
-            tx.objectStore('translations').put(val, key);
+            const store = tx.objectStore('translations');
+            for (const [k, v] of entries) {
+              store.put(v, k);
+            }
             tx.oncomplete = () => resolve(true);
             tx.onerror = () => resolve(false);
           } catch (err) {
@@ -111,6 +129,11 @@
         });
       }
     };
+
+    window.addEventListener('pagehide', () => idb.flush());
+    window.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') idb.flush();
+    });
 
     class ErrorBoundary extends Component {
       constructor(props) {
@@ -136,7 +159,7 @@
 
     const EXTENDED_STOP_WORDS = new Set(['the', 'be', 'to', 'of', 'and', 'a', 'in', 'that', 'have', 'i', 'it', 'for', 'not', 'on', 'with', 'he', 'as', 'you', 'do', 'at', 'this', 'but', 'his', 'by', 'from', 'they', 'we', 'say', 'her', 'she', 'or', 'an', 'will', 'my', 'one', 'all', 'would', 'there', 'their', 'what', 'so', 'up', 'out', 'if', 'about', 'who', 'get', 'which', 'go', 'me', 'when', 'make', 'can', 'like', 'time', 'no', 'just', 'him', 'know', 'take', 'people', 'into', 'year', 'your', 'good', 'some', 'could', 'them', 'see', 'other', 'than', 'then', 'now', 'look', 'only', 'come', 'its', 'over', 'think', 'also', 'back', 'after', 'use', 'two', 'how', 'our', 'work', 'first', 'well', 'way', 'even', 'new', 'want', 'because', 'any', 'these', 'give', 'day', 'most', 'us', 'are', 'is', 'was', 'were', 'am', 'has', 'had', 'been', 'being', 'does', 'did', 'doing', 'vocabularylist', 'words', 'page']);
 
-    // 全球真實英語高頻率基準表 (配合 Gemini 搜尋評分)
+    // 全球真實英語高頻率基準表 (Google 10,000 English Corpus)
     window.REAL_WORLD_FREQ = new Map();
     fetch('https://raw.githubusercontent.com/first20hours/google-10000-english/master/google-10000-english-no-swears.txt')
       .then(r => r.text())
@@ -185,7 +208,6 @@
       const [isSyncing, setIsSyncing] = useState(false);
       const [authLoading, setAuthLoading] = useState(true);
       const [isCloudReady, setIsCloudReady] = useState(false);
-      const [defLang, setDefLang] = useState(localStorage.getItem('dse_vocab_lang') || 'both');
 
       const [isPreloading, setIsPreloading] = useState(false);
       const [preloadStats, setPreloadStats] = useState({ current: 0, total: 0 });
@@ -241,12 +263,13 @@
               if (raw && w) {
                 const parsed = JSON.parse(raw);
                 if (parsed && (parsed.translation || (parsed.richTranslation && parsed.richTranslation.length > 0))) {
-                  await idb.set(w, parsed);
+                  idb.set(w, parsed);
                 }
               }
               localStorage.removeItem(k);
             } catch (e) {}
           }
+          await idb.flush();
           refreshCachedCount(words);
         })();
       }, []);
@@ -322,7 +345,7 @@
         }
       };
 
-      // 🚀 極速雙語抓取引擎（單一請求同時取得：繁中翻譯 + 詞性 + 英英解釋 + 音標）
+      // 🚀 防卡死雙語抓取引擎（結合 Google 雙語參數 + Datamuse WordNet 字典 + DictionaryAPI 三重備援）
       const fetchWordData = async (wordStr, wordObj, onUpdate, forceEnDef = false) => {
         if (!wordStr) return false;
         const lowerWord = wordStr.toLowerCase();
@@ -343,91 +366,108 @@
         const hasChinese = !!(currentData.translation || (currentData.richTranslation && currentData.richTranslation.length > 0));
         const hasEnglish = !!(currentData.enDef && currentData.enDef.length > 0);
 
-        // 若快取已齊全，0 毫秒直接回傳！
-        if (hasChinese && (hasEnglish || isPhrase || (!forceEnDef && currentData.checkedEn))) {
+        if (hasChinese && (hasEnglish || isPhrase || !forceEnDef)) {
           if (onUpdate) onUpdate(currentData);
           return true;
         }
 
-        // 先顯示目前已有的快取內容，不卡畫面
         if (hasChinese && onUpdate) {
           onUpdate(currentData);
         }
 
-        let isUpdated = false;
+        const posMap = { 'noun':'名詞', 'verb':'動詞', 'adjective':'形容詞', 'adverb':'副詞', 'preposition':'介詞', 'pronoun':'代名詞', 'conjunction':'連接詞', 'exclamation':'感嘆詞', 'abbreviation':'縮寫', 'phrase':'片語', 'idiom':'慣用語', 'n':'名詞', 'v':'動詞', 'adj':'形容詞', 'adv':'副詞' };
 
-        try {
-          // 使用 Google 字典加強參數 dt=t, dt=bd (中文詞性), dt=md (權威英英定義), dt=rm (音標)
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 3500);
-          const res = await fetch(
-            `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=zh-TW&dt=t&dt=bd&dt=md&dt=rm&q=${encodeURIComponent(lowerWord)}`,
-            { signal: controller.signal }
-          );
-          clearTimeout(timer);
+        // 步驟 1：若缺中文或英文定義，向 Google 字典請求 (加入 hl=en 確保回傳 data[12] 英英定義，並備援雙通道防封鎖)
+        if (!hasChinese || (!hasEnglish && !isPhrase)) {
+          const clients = ['gtx', 'dict-chrome-ex'];
+          for (const clientType of clients) {
+            try {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), 3000);
+              const res = await fetch(
+                `https://translate.googleapis.com/translate_a/single?client=${clientType}&sl=en&tl=zh-TW&hl=en&dt=t&dt=bd&dt=md&dt=rm&q=${encodeURIComponent(lowerWord)}`,
+                { signal: controller.signal }
+              );
+              clearTimeout(timer);
 
-          if (res.ok) {
-            const data = await res.json();
-            if (Array.isArray(data[0])) {
-              const transText = data[0].map(part => part?.[0] || '').join('').trim();
-              if (transText) {
-                currentData.translation = transText;
-                isUpdated = true;
-              }
-            }
-            if (Array.isArray(data[1])) {
-              const posMap = { 'noun':'名詞', 'verb':'動詞', 'adjective':'形容詞', 'adverb':'副詞', 'preposition':'介詞', 'pronoun':'代名詞', 'conjunction':'連接詞', 'exclamation':'感嘆詞', 'abbreviation':'縮寫', 'phrase':'片語', 'idiom':'慣用語' };
-              currentData.richTranslation = data[1].map(item => ({
-                pos: posMap[item[0]?.toLowerCase()] || item[0],
-                terms: Array.isArray(item[1]) ? item[1].slice(0, 5) : []
-              }));
-              isUpdated = true;
-            }
-            // 解析 Google 內建英英定義 (data[12])
-            if (Array.isArray(data[12]) && data[12].length > 0) {
-              const extractedEn = [];
-              data[12].forEach(posBlock => {
-                const pos = posBlock[0] || 'def';
-                if (Array.isArray(posBlock[1])) {
-                  posBlock[1].slice(0, 2).forEach(defItem => {
-                    if (defItem?.[0]) extractedEn.push({ pos, def: defItem[0] });
-                  });
+              if (res.ok) {
+                const data = await res.json();
+                if (Array.isArray(data[0])) {
+                  const transText = data[0].map(part => part?.[0] || '').join('').trim();
+                  if (transText) currentData.translation = transText;
                 }
-              });
-              if (extractedEn.length > 0) {
-                currentData.enDef = extractedEn.slice(0, 3);
-                currentData.checkedEn = true;
-                isUpdated = true;
+                if (Array.isArray(data[1])) {
+                  currentData.richTranslation = data[1].map(item => ({
+                    pos: posMap[item[0]?.toLowerCase()] || item[0],
+                    terms: Array.isArray(item[1]) ? item[1].slice(0, 5) : []
+                  }));
+                }
+                if (Array.isArray(data[12]) && data[12].length > 0) {
+                  const extractedEn = [];
+                  data[12].forEach(posBlock => {
+                    const pos = posBlock[0] || 'def';
+                    if (Array.isArray(posBlock[1])) {
+                      posBlock[1].slice(0, 2).forEach(defItem => {
+                        if (defItem?.[0]) extractedEn.push({ pos, def: defItem[0] });
+                      });
+                    }
+                  });
+                  if (extractedEn.length > 0) {
+                    currentData.enDef = extractedEn.slice(0, 3);
+                  }
+                }
+                break; // 成功即跳出備援迴圈
               }
-            }
+            } catch (e) {}
           }
-        } catch (e) {}
+        }
 
-        // 若 Google 未回傳英英定義且為單字，使用 DictionaryAPI 快速補齊 (2.2秒超時保護，絕不卡死)
+        // 步驟 2：若仍無英英解釋，在需要英文解釋時使用超高速 Datamuse WordNet API (無嚴格限流，極速回傳英英定義)
         if (!isPhrase && (!currentData.enDef || currentData.enDef.length === 0) && (forceEnDef || !currentData.checkedEn)) {
           try {
             const controller2 = new AbortController();
-            const timer2 = setTimeout(() => controller2.abort(), 2200);
-            const r2 = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(lowerWord)}`, { signal: controller2.signal });
+            const timer2 = setTimeout(() => controller2.abort(), 2000);
+            const r2 = await fetch(`https://api.datamuse.com/words?sp=${encodeURIComponent(lowerWord)}&md=d&max=1`, { signal: controller2.signal });
             clearTimeout(timer2);
             if (r2.ok) {
               const d2 = await r2.json();
-              if (d2[0]?.meanings) {
-                currentData.phonetic = d2[0].phonetic || d2[0].phonetics?.find(p => p.text)?.text || currentData.phonetic || '';
-                currentData.enDef = d2[0].meanings.map(m => ({
-                  pos: m.partOfSpeech,
-                  def: m.definitions?.[0]?.definition || ''
-                })).filter(x => x.def).slice(0, 3);
-                isUpdated = true;
+              if (d2[0]?.defs && Array.isArray(d2[0].defs)) {
+                currentData.enDef = d2[0].defs.slice(0, 3).map(rawDef => {
+                  const parts = rawDef.split('\t');
+                  return {
+                    pos: parts.length > 1 ? parts[0] : 'def',
+                    def: parts.length > 1 ? parts.slice(1).join(' ') : rawDef
+                  };
+                });
               }
             }
-            currentData.checkedEn = true;
           } catch (e) {}
+
+          // 步驟 3：若連 Datamuse 也沒有且為翻卡/詳情查看，再用 DictionaryAPI 補抓音標與解釋
+          if (forceEnDef && (!currentData.enDef || currentData.enDef.length === 0)) {
+            try {
+              const controller3 = new AbortController();
+              const timer3 = setTimeout(() => controller3.abort(), 2000);
+              const r3 = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(lowerWord)}`, { signal: controller3.signal });
+              clearTimeout(timer3);
+              if (r3.ok) {
+                const d3 = await r3.json();
+                if (d3[0]?.meanings) {
+                  currentData.phonetic = d3[0].phonetic || d3[0].phonetics?.find(p => p.text)?.text || currentData.phonetic || '';
+                  currentData.enDef = d3[0].meanings.map(m => ({
+                    pos: m.partOfSpeech,
+                    def: m.definitions?.[0]?.definition || ''
+                  })).filter(x => x.def).slice(0, 3);
+                }
+              }
+            } catch (e) {}
+          }
+          currentData.checkedEn = true;
         }
 
         const finalHasChinese = !!(currentData.translation || (currentData.richTranslation && currentData.richTranslation.length > 0));
         if (finalHasChinese) {
-          await idb.set(lowerWord, currentData);
+          idb.set(lowerWord, currentData);
           if (onUpdate) onUpdate({ ...currentData });
           return true;
         } else {
@@ -436,14 +476,14 @@
         }
       };
 
+      // 🎯 抽取 20 單字回合（兩個模式皆按現實世界出現頻率加權）
       const startStudySession = async () => {
         setIsPreparingSession(true);
         
         let pool = words.filter(w => {
           if (!w || !w.word) return false;
           if (studyMode === 'all') return true;
-          if (studyMode === 'learning') return w.status === 'new' || w.status === 'review';
-          return w.status === studyMode;
+          return w.status === 'new' || w.status === 'review';
         });
 
         if (pool.length === 0) {
@@ -461,7 +501,7 @@
           const weights = poolCopy.map(w => {
             const count = w.viewCount || 0;
             const realWorldFreq = w.aiScore || window.REAL_WORLD_FREQ.get(w.word.toLowerCase()) || 45;
-            const reviewBoost = w.status === 'review' ? 1.6 : 1.0;
+            const reviewBoost = w.status === 'review' ? 1.5 : 1.0;
             const weight = ((realWorldFreq * 10) * reviewBoost) / Math.pow(count + 1, 1.8);
             totalWeight += weight;
             return weight;
@@ -485,11 +525,12 @@
         setIsPreparingSession(false);
         setView('study');
 
-        // 背景靜默預載本回合 20 個單字（翻開字卡時 0 延遲秒開）
+        // 背景靜默預載本回合 20 個單字的完整中英雙語解釋
         setTimeout(async () => {
           for (const wObj of selected) {
             await fetchWordData(wObj.word, wObj, null, true);
           }
+          await idb.flush();
           refreshCachedCount();
         }, 50);
       };
@@ -503,7 +544,6 @@
           setDefinition(mem ? { ...mem } : null);
           setIsLoadingDef(false);
 
-          // 預載當前與接下來 2 張字卡的完整中英解釋
           [0, 1, 2].forEach(offset => {
             const target = sessionList[studyIndex + offset];
             if (target) fetchWordData(target.word, target, null, true);
@@ -637,7 +677,6 @@
             }
           });
         } else {
-          // 1. 先移除使用者選擇「捨棄」的片語
           discardedPhrases.forEach(phrase => {
             if (phrase) {
               const pRegex = new RegExp('\\b' + phrase.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'g');
@@ -645,7 +684,6 @@
             }
           });
 
-          // 2. 寫入使用者確認保留（或手動修改後）的片語，並從原文抹除以防重複拆成單字
           approvedCustomPhrases.forEach(phrase => {
             if (phrase) {
               uniqueMap.set(phrase, true);
@@ -657,7 +695,6 @@
             }
           });
 
-          // 3. 拆解剩餘單字
           const wordMatches = cleanText.match(/\b[a-z]+(-[a-z]+)*\b/g);
           if (wordMatches) {
             wordMatches.forEach(w => {
@@ -767,7 +804,6 @@
           if (hasChinese) {
             setDefinition({ ...cached, translation: wordObj.customTrans || cached.translation });
             setIsLoadingDef(false);
-            // 若是單字但還沒有英文解釋，在背景立即補抓並即時更新畫面
             if (!hasEn && !lowerW.includes(' ')) {
               fetchWordData(wordObj.word, wordObj, (updatedData) => {
                 if (currentCardWordRef.current === lowerW) {
@@ -821,6 +857,7 @@
         const existingCache = window.memDictCache.get(lowerW) || {};
         if (detailCustomTrans) {
           idb.set(lowerW, { ...existingCache, translation: detailCustomTrans });
+          idb.flush();
         }
         setActiveDetailWord(null);
         alert("儲存成功！");
@@ -856,7 +893,7 @@
         alert("已清空單字清單（IndexedDB 離線翻譯快取已永久保留）。");
       };
 
-      // 🚀 15 通道極速並發下載引擎（支援斷點續傳，重刷頁面進度永久保留）
+      // 🚀 穩定高速並發下載引擎（防封鎖節流 + 雙通道自動切換 + 批次 IndexedDB 寫入，絕不卡死）
       const startPreload = async () => {
         await idb.loadAllToMemory();
         const uncachedWords = words.filter(w => w && w.word && !isWordCached(w.word));
@@ -878,8 +915,8 @@
         } catch(e) {}
 
         let idx = 0;
-        let completedInSession = 0;
-        const CONCURRENCY = 15;
+        let newlyCached = 0;
+        const CONCURRENCY = 6; // 黃金 6 通道：兼顧極速與防止 Google 防火牆封鎖
 
         const worker = async () => {
           while (idx < uncachedWords.length && preloadRef.current) {
@@ -888,28 +925,28 @@
             const wObj = uncachedWords[currentIndex];
             const ok = await fetchWordData(wObj.word, wObj, null, false);
             if (ok) {
-              completedInSession++;
-              if (completedInSession % 3 === 0 || currentCached + completedInSession === totalWordsCount) {
-                const updatedTotal = Math.min(totalWordsCount, currentCached + completedInSession);
-                setPreloadStats({ current: updatedTotal, total: totalWordsCount });
-                setCachedCount(updatedTotal);
-              }
+              newlyCached++;
+              const updatedTotal = Math.min(totalWordsCount, currentCached + newlyCached);
+              setPreloadStats({ current: updatedTotal, total: totalWordsCount });
+              setCachedCount(updatedTotal);
+              await new Promise(r => setTimeout(r, 45));
+            } else {
+              // 若遇短暫限流，自動緩衝 600ms 再繼續，確保不卡死
+              await new Promise(r => setTimeout(r, 600));
             }
           }
         };
 
         await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+        await idb.flush();
 
         const finalCount = refreshCachedCount();
         setPreloadStats({ current: finalCount, total: totalWordsCount });
         setIsPreloading(false);
         if (wakeLockRef.current) { wakeLockRef.current.release().catch(()=>{}); wakeLockRef.current = null; }
-        if (preloadRef.current) alert("🎉 離線雙語翻譯包極速下載完成！");
-      };
-
-      const changeLangPreference = (e) => {
-        setDefLang(e.target.value);
-        localStorage.setItem('dse_vocab_lang', e.target.value);
+        if (preloadRef.current && finalCount >= totalWordsCount) {
+          alert("🎉 離線雙語翻譯包全部下載完成！");
+        }
       };
 
       const renderRichChinese = (defObj) => {
@@ -938,7 +975,7 @@
         if (isPhrase) {
           return <p className="text-xs text-gray-400 leading-relaxed font-medium">片語/慣用語請直接參考上方中文解釋。</p>;
         }
-        return <p className="text-xs text-gray-400 leading-relaxed font-medium">正在補齊英文解釋，請參考上方中文翻譯。</p>;
+        return <p className="text-xs text-gray-400 leading-relaxed font-medium">此單字暫無額外英英釋義，請參考上方中文解釋。</p>;
       };
 
       const renderImport = () => (
@@ -1007,7 +1044,7 @@
                   {isPhrase && <div className="absolute top-3 right-4 bg-purple-50 text-purple-600 text-[10px] font-bold px-2 py-1 rounded-md border">🧩 片語</div>}
                   {freqScore && !isPhrase && <div className="absolute top-3 right-4 bg-red-50 text-red-600 text-[10px] font-bold px-2 py-1 rounded-md border">🔥 現實高頻: {freqScore}/100</div>}
                   
-                  <span className="text-[10px] text-indigo-400 font-bold mb-3 block bg-indigo-50 px-2 py-0.5 rounded-full">點擊卡片瞬間看解釋</span>
+                  <span className="text-[10px] text-indigo-400 font-bold mb-3 block bg-indigo-50 px-2 py-0.5 rounded-full">點擊卡片瞬間看中英解釋</span>
                   <h1 className="text-3xl font-black text-gray-900 mb-5 leading-tight">{currentWordObj.word}</h1>
                   <div className="flex gap-3 justify-center">
                     <button onClick={(e) => speakWord(currentWordObj.word, 'UK', e)} className="px-3 py-2 bg-indigo-50 text-indigo-700 rounded-xl text-xs font-bold shadow-sm cursor-pointer">🇬🇧 英式</button>
@@ -1029,18 +1066,14 @@
                   <div className="flex-grow overflow-y-auto text-sm space-y-3">
                     {isLoadingDef && !definition ? <div className="text-indigo-500 text-xs text-center py-8 font-bold animate-pulse">⚡ 即時載入雙語字典中...</div> : (
                       <div>
-                        {(defLang === 'both' || defLang === 'zh') && (
-                          <div className="bg-indigo-50/50 p-3 rounded-xl border mb-3">
-                            <div className="text-[10px] text-indigo-400 font-bold mb-2 uppercase">繁體中文解釋</div>
-                            {renderRichChinese(definition)}
-                          </div>
-                        )}
-                        {(defLang === 'both' || defLang === 'en') && (
-                          <div className={defLang === 'both' ? "border-t border-gray-200 pt-3" : ""}>
-                            <div className="text-[10px] text-gray-400 font-bold mb-2 uppercase">English Definition</div>
-                            {renderRichEnglish(definition, isPhrase)}
-                          </div>
-                        )}
+                        <div className="bg-indigo-50/50 p-3 rounded-xl border mb-3">
+                          <div className="text-[10px] text-indigo-400 font-bold mb-2 uppercase">繁體中文解釋</div>
+                          {renderRichChinese(definition)}
+                        </div>
+                        <div className="border-t border-gray-200 pt-3">
+                          <div className="text-[10px] text-gray-400 font-bold mb-2 uppercase">English Definition</div>
+                          {renderRichEnglish(definition, isPhrase)}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1088,7 +1121,7 @@
                   <div className="bg-emerald-500 h-full transition-all duration-300" style={{ width: `${percent}%` }}></div>
                 </div>
                 {isPreloading ? (
-                  <button onClick={() => { preloadRef.current = false; setIsPreloading(false); }} className="w-full py-2.5 bg-red-50 text-red-600 border border-red-200 rounded-lg text-xs font-bold cursor-pointer">
+                  <button onClick={() => { preloadRef.current = false; setIsPreloading(false); idb.flush(); }} className="w-full py-2.5 bg-red-50 text-red-600 border border-red-200 rounded-lg text-xs font-bold cursor-pointer">
                     ⏸ 暫停下載 (目前已下載進度已永久保存)
                   </button>
                 ) : (
@@ -1099,22 +1132,10 @@
               </div>
 
               <div className="bg-white p-4 rounded-xl shadow-sm border">
-                <label className="text-xs font-bold text-gray-700 block mb-2">🌐 解釋顯示語言：</label>
-                <select value={defLang} onChange={changeLangPreference} className="w-full p-2.5 text-sm border rounded-lg outline-none bg-gray-50 text-gray-800 font-semibold cursor-pointer">
-                  <option value="both">中英雙語對照 (建議)</option>
-                  <option value="zh">僅顯示繁體中文</option>
-                  <option value="en">僅顯示英文解釋</option>
-                </select>
-              </div>
-
-              <div className="bg-white p-4 rounded-xl shadow-sm border">
-                <label className="text-xs font-bold text-gray-700 block mb-2">🎯 抽取 20 單字回合 (現實頻率加權)：</label>
+                <label className="text-xs font-bold text-gray-700 block mb-2">🎯 抽取 20 單字回合 (按現實世界頻率加權)：</label>
                 <select value={studyMode} onChange={(e) => setStudyMode(e.target.value)} className="w-full p-2.5 text-sm border rounded-lg outline-none bg-indigo-50/50 text-indigo-900 font-semibold cursor-pointer mb-3">
-                  <option value="learning">🎯 優先學習：「未學」與「需複習」 (推薦)</option>
-                  <option value="all">🌐 從全部單字抽 (現實高頻詞優先)</option>
-                  <option value="new">🆕 只從「未學習」隨機抽</option>
-                  <option value="review">🔄 只從「需複習」錯題隨機抽</option>
-                  <option value="known">✅ 只從「已掌握」隨機抽</option>
+                  <option value="learning">🎯 未學習與需複習 (按現實頻率優先)</option>
+                  <option value="all">🌐 全部單詞 (按現實頻率優先)</option>
                 </select>
                 <button onClick={startStudySession} disabled={isPreparingSession} className="w-full py-3 bg-indigo-600 text-white font-bold rounded-lg text-sm shadow cursor-pointer disabled:opacity-50">▶ 開始 20 字隨機學習回合</button>
               </div>
@@ -1319,18 +1340,14 @@
                 <div className="flex-grow overflow-y-auto text-xs mb-3 space-y-4">
                   {isLoadingDetailDef && !detailDef ? <div className="text-center text-gray-400 py-3">載入字典解釋中...</div> : (
                     <div className="bg-slate-50 p-3 rounded-lg border border-gray-200">
-                      {(defLang === 'both' || defLang === 'zh') && (
-                        <div className="mb-3">
-                          <span className="text-[10px] text-indigo-400 font-bold mb-1 uppercase block">繁體中文解釋</span>
-                          {renderRichChinese(detailDef)}
-                        </div>
-                      )}
-                      {(defLang === 'both' || defLang === 'en') && (
-                        <div className={defLang === 'both' ? "border-t border-gray-200 pt-3" : ""}>
-                          <span className="text-[10px] text-gray-400 font-bold mb-1 uppercase block">English Definition</span>
-                          {renderRichEnglish(detailDef, activeDetailWord.word.includes(' '))}
-                        </div>
-                      )}
+                      <div className="mb-3">
+                        <span className="text-[10px] text-indigo-400 font-bold mb-1 uppercase block">繁體中文解釋</span>
+                        {renderRichChinese(detailDef)}
+                      </div>
+                      <div className="border-t border-gray-200 pt-3">
+                        <span className="text-[10px] text-gray-400 font-bold mb-1 uppercase block">English Definition</span>
+                        {renderRichEnglish(detailDef, activeDetailWord.word.includes(' '))}
+                      </div>
                     </div>
                   )}
 
