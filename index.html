@@ -2,31 +2,63 @@
 <html lang="zh-HK">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>DSE 5000+ 單字神器</title>
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
-  <!-- React & ReactDOM -->
+  <!-- Google Fonts: Inter & Noto Sans TC -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800;900&family=Noto+Sans+TC:wght@400;500;700;900&display=swap" rel="stylesheet">
+  <!-- React & ReactDOM 18 -->
   <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
-  <!-- Babel -->
+  <!-- Babel Standalone -->
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
   <!-- Tesseract.js (OCR) -->
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <style>
+    body {
+      font-family: 'Inter', 'Noto Sans TC', -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-tap-highlight-color: transparent;
+    }
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
   </style>
 </head>
-<body class="bg-slate-50">
-  <div id="root"></div>
+<body class="bg-slate-50 text-gray-900">
+  <!-- 初始載入畫面：確保 React 掛載前不會一片空白 -->
+  <div id="root">
+    <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;font-family:sans-serif;color:#4f46e5;padding:24px;text-align:center;">
+      <div style="font-size:36px;margin-bottom:12px;">✨</div>
+      <div style="font-weight:700;font-size:16px;margin-bottom:6px;">DSE 5000+ 單字神器啟動中...</div>
+      <div style="font-size:12px;color:#64748b;">正在載入核心元件與離線字庫</div>
+    </div>
+  </div>
 
   <!-- Firebase SDK Compat -->
   <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
 
+  <!-- 全域啟動錯誤捕捉器 -->
+  <script>
+    window.addEventListener('error', function(e) {
+      var root = document.getElementById('root');
+      if (root && root.innerText && root.innerText.indexOf('啟動中') !== -1) {
+        root.innerHTML =
+          '<div style="padding:32px 20px;text-align:center;font-family:sans-serif;max-width:420px;margin:40px auto;">' +
+          '<div style="font-size:40px;margin-bottom:12px;">⚠️</div>' +
+          '<h2 style="font-size:18px;font-weight:700;color:#1e293b;margin-bottom:8px;">頁面啟動時遇到錯誤</h2>' +
+          '<p style="font-size:12px;color:#64748b;margin-bottom:16px;word-break:break-all;">' + (e.message || '未知錯誤') + '</p>' +
+          '<button onclick="window.location.reload()" style="padding:10px 20px;background:#4f46e5;color:#fff;border:none;border-radius:12px;font-weight:700;font-size:13px;">重新整理</button>' +
+          '</div>';
+      }
+    });
+  </script>
+
   <script type="text/babel">
+    // ==================== Firebase 初始化 ====================
     const firebaseConfig = {
       apiKey: "AIzaSyC_RkNFqihJ8rkuFsSOf1l9XX7c71sQxng",
       authDomain: "dse-vocab-5dcac.firebaseapp.com",
@@ -39,41 +71,55 @@
 
     let auth = null;
     let db = null;
-
     try {
-      if (firebaseConfig.apiKey) {
-        firebase.initializeApp(firebaseConfig);
+      if (firebaseConfig.apiKey && window.firebase) {
+        if (!firebase.apps.length) {
+          firebase.initializeApp(firebaseConfig);
+        }
         auth = firebase.auth();
         db = firebase.firestore();
       }
-    } catch(e) {}
+    } catch (e) {
+      console.warn("Firebase 初始化跳過:", e);
+    }
 
-    const { useState, useEffect, useRef, Component } = React;
+    const { useState, useEffect, useRef, useMemo, Component } = React;
 
-    // 💾 記憶體快取層 + IndexedDB 批次寫入佇列（徹底解決 iOS Safari 寫入卡頓與進度凍結問題）
+    // ==================== IndexedDB 永久快取與批次寫入引擎 ====================
+    // 記憶體快取層：確保翻開字卡時 0 毫秒同步瞬間顯示
     window.memDictCache = new Map();
 
     const idb = {
       db: null,
       pendingWrites: new Map(),
       flushTimer: null,
+
       async init() {
         if (this.db) return this.db;
         return new Promise((resolve) => {
-          const req = indexedDB.open('DSE_Vocab_Dict_DB_v1', 1);
-          req.onupgradeneeded = (e) => {
-            const database = e.target.result;
-            if (!database.objectStoreNames.contains('translations')) {
-              database.createObjectStore('translations');
-            }
-          };
-          req.onsuccess = (e) => {
-            this.db = e.target.result;
-            resolve(this.db);
-          };
-          req.onerror = () => resolve(null);
+          try {
+            const req = indexedDB.open('DSE_Vocab_Dict_DB_v1', 2);
+            req.onupgradeneeded = (e) => {
+              const database = e.target.result;
+              if (!database.objectStoreNames.contains('translations')) {
+                database.createObjectStore('translations');
+              }
+              if (!database.objectStoreNames.contains('app_data')) {
+                database.createObjectStore('app_data');
+              }
+            };
+            req.onsuccess = (e) => {
+              this.db = e.target.result;
+              resolve(this.db);
+            };
+            req.onerror = () => resolve(null);
+          } catch (err) {
+            resolve(null);
+          }
         });
       },
+
+      // 啟動時將所有已下載翻譯載入記憶體
       async loadAllToMemory() {
         const database = await this.init();
         if (!database) return 0;
@@ -97,34 +143,68 @@
           }
         });
       },
+
+      // 寫入翻譯：即時存進記憶體並合併批次寫入磁碟，防止 iOS Safari 鎖死
       set(key, val) {
         window.memDictCache.set(key, val);
         this.pendingWrites.set(key, val);
         if (!this.flushTimer) {
-          this.flushTimer = setTimeout(() => this.flush(), 350);
+          this.flushTimer = setTimeout(() => this.flush(), 400);
         }
       },
+
       async flush() {
         if (this.flushTimer) {
           clearTimeout(this.flushTimer);
           this.flushTimer = null;
         }
-        if (this.pendingWrites.size === 0) return;
+        if (this.pendingWrites.size === 0) return true;
         const entries = Array.from(this.pendingWrites.entries());
         this.pendingWrites.clear();
         const database = await this.init();
-        if (!database) return;
+        if (!database) return false;
         return new Promise((resolve) => {
           try {
             const tx = database.transaction('translations', 'readwrite');
             const store = tx.objectStore('translations');
-            for (const [k, v] of entries) {
-              store.put(v, k);
+            for (let i = 0; i < entries.length; i++) {
+              store.put(entries[i][1], entries[i][0]);
             }
             tx.oncomplete = () => resolve(true);
             tx.onerror = () => resolve(false);
           } catch (err) {
             resolve(false);
+          }
+        });
+      },
+
+      // 額外保存單字清單至 IndexedDB（解決字數超過 8000 時 localStorage 容量不足問題）
+      async saveWordList(wordsArr) {
+        const database = await this.init();
+        if (!database || !database.objectStoreNames.contains('app_data')) return;
+        return new Promise((resolve) => {
+          try {
+            const tx = database.transaction('app_data', 'readwrite');
+            tx.objectStore('app_data').put(wordsArr, 'words_list');
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          } catch (err) {
+            resolve(false);
+          }
+        });
+      },
+
+      async loadWordList() {
+        const database = await this.init();
+        if (!database || !database.objectStoreNames.contains('app_data')) return null;
+        return new Promise((resolve) => {
+          try {
+            const tx = database.transaction('app_data', 'readonly');
+            const req = tx.objectStore('app_data').get('words_list');
+            req.onsuccess = (e) => resolve(e.target.result || null);
+            req.onerror = () => resolve(null);
+          } catch (err) {
+            resolve(null);
           }
         });
       }
@@ -135,21 +215,155 @@
       if (document.visibilityState === 'hidden') idb.flush();
     });
 
+    // ==================== 現實世界詞彙頻率資料庫 (Google 10,000 Corpus) ====================
+    window.REAL_WORLD_FREQ = new Map();
+    const FREQ_CACHE_KEY = 'dse_google_10k_freq_v1';
+
+    const populateFreqMap = (text) => {
+      if (!text) return 0;
+      const lines = text.split(/\r?\n/);
+      let rank = 1;
+      for (let i = 0; i < lines.length; i++) {
+        const w = lines[i].trim().toLowerCase();
+        if (w && !window.REAL_WORLD_FREQ.has(w)) {
+          window.REAL_WORLD_FREQ.set(w, rank++);
+        }
+      }
+      return window.REAL_WORLD_FREQ.size;
+    };
+
+    const initRealWorldFreq = async () => {
+      try {
+        const cached = localStorage.getItem(FREQ_CACHE_KEY);
+        if (cached && cached.length > 10000) {
+          populateFreqMap(cached);
+          return;
+        }
+      } catch (e) {}
+
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6000);
+        const res = await fetch(
+          'https://raw.githubusercontent.com/first20hours/google-10000-english/master/google-10000-english-no-swears.txt',
+          { signal: controller.signal }
+        );
+        clearTimeout(timer);
+        if (res.ok) {
+          const txt = await res.text();
+          populateFreqMap(txt);
+          try { localStorage.setItem(FREQ_CACHE_KEY, txt); } catch (e) {}
+        }
+      } catch (e) {
+        console.warn("現實世界詞頻庫背景載入失敗，將使用預設權重");
+      }
+    };
+
+    // 計算單字或片語的現實世界高頻分數 (1 ~ 100)
+    const getRealWorldScore = (wordStr) => {
+      if (!wordStr) return 20;
+      const map = window.REAL_WORLD_FREQ;
+      const lower = wordStr.trim().toLowerCase();
+
+      const lookupSingle = (token) => {
+        if (map.has(token)) return map.get(token);
+        // 嘗試常見字尾還原，避免變化型被誤判為冷僻字
+        const candidates = [];
+        if (token.endsWith('ies') && token.length > 4) candidates.push(token.slice(0, -3) + 'y');
+        if (token.endsWith('ied') && token.length > 4) candidates.push(token.slice(0, -3) + 'y');
+        if (token.endsWith('ing') && token.length > 5) {
+          candidates.push(token.slice(0, -3));
+          candidates.push(token.slice(0, -3) + 'e');
+        }
+        if (token.endsWith('ed') && token.length > 4) {
+          candidates.push(token.slice(0, -2));
+          candidates.push(token.slice(0, -1));
+        }
+        if (token.endsWith('es') && token.length > 4) candidates.push(token.slice(0, -2));
+        if (token.endsWith('s') && token.length > 3) candidates.push(token.slice(0, -1));
+        if (token.endsWith('ly') && token.length > 4) candidates.push(token.slice(0, -2));
+
+        for (let i = 0; i < candidates.length; i++) {
+          if (map.has(candidates[i])) return map.get(candidates[i]);
+        }
+        return null;
+      };
+
+      const rankToScore = (rank) => {
+        if (!rank) return 15;
+        // 前 1000 名約 85~100 分，前 3000 名約 72~85 分，前 10000 名約 40~72 分
+        const ratio = Math.min(1, Math.max(0, (rank - 1) / 10000));
+        return Math.round(100 - Math.pow(ratio, 0.55) * 60);
+      };
+
+      if (!lower.includes(' ')) {
+        // 連字號單詞拆開比對或直接查詢
+        const directRank = lookupSingle(lower);
+        if (directRank) return rankToScore(directRank);
+        if (lower.includes('-')) {
+          const parts = lower.split('-').filter(Boolean);
+          let best = null;
+          for (let i = 0; i < parts.length; i++) {
+            const r = lookupSingle(parts[i]);
+            if (r && (!best || r < best)) best = r;
+          }
+          if (best) return Math.max(25, rankToScore(best) - 10);
+        }
+        return 15;
+      }
+
+      // 片語：根據組成詞的實用度給予均衡權重，避免實用片語被埋沒
+      const tokens = lower.split(/[^a-z]+/).filter(t => t.length >= 2);
+      if (tokens.length === 0) return 35;
+      let sum = 0;
+      let found = 0;
+      for (let i = 0; i < tokens.length; i++) {
+        const r = lookupSingle(tokens[i]);
+        if (r) {
+          sum += rankToScore(r);
+          found++;
+        }
+      }
+      if (found === 0) return 30;
+      return Math.min(82, Math.max(35, Math.round((sum / found) * 0.85)));
+    };
+
+    // ==================== 帶強制超時的 Fetch 工具 ====================
+    const fetchWithTimeout = async (url, timeoutMs = 4000) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(timer);
+        return res;
+      } catch (err) {
+        clearTimeout(timer);
+        throw err;
+      }
+    };
+
+    // ==================== 錯誤邊界 ====================
     class ErrorBoundary extends Component {
       constructor(props) {
         super(props);
-        this.state = { hasError: false };
+        this.state = { hasError: false, errMsg: '' };
       }
-      static getDerivedStateFromError(error) { return { hasError: true }; }
-      componentDidCatch(error, errorInfo) { console.error("UI Error:", error, errorInfo); }
+      static getDerivedStateFromError(error) {
+        return { hasError: true, errMsg: error ? error.message : '' };
+      }
+      componentDidCatch(error, errorInfo) {
+        console.error("UI Error:", error, errorInfo);
+      }
       render() {
         if (this.state.hasError) {
           return (
             <div className="flex flex-col items-center justify-center min-h-screen p-6 text-center bg-slate-50">
               <div className="text-4xl mb-3">⚠️</div>
               <h2 className="text-lg font-bold text-gray-800 mb-2">畫面遇到了一點小狀況</h2>
-              <p className="text-xs text-gray-500 mb-4">系統已攔截錯誤，請點擊下方按鈕安全重啟。</p>
-              <button onClick={() => window.location.reload()} className="px-5 py-2.5 bg-indigo-600 text-white font-bold rounded-xl text-xs cursor-pointer shadow">重新載入頁面</button>
+              <p className="text-xs text-gray-500 mb-4">{this.state.errMsg || '系統已攔截錯誤，請點擊下方按鈕安全重啟。'}</p>
+              <button onClick={() => window.location.reload()} className="px-5 py-2.5 bg-indigo-600 text-white font-bold rounded-xl text-xs cursor-pointer shadow">
+                重新載入頁面
+              </button>
             </div>
           );
         }
@@ -157,45 +371,434 @@
       }
     }
 
-    const EXTENDED_STOP_WORDS = new Set(['the', 'be', 'to', 'of', 'and', 'a', 'in', 'that', 'have', 'i', 'it', 'for', 'not', 'on', 'with', 'he', 'as', 'you', 'do', 'at', 'this', 'but', 'his', 'by', 'from', 'they', 'we', 'say', 'her', 'she', 'or', 'an', 'will', 'my', 'one', 'all', 'would', 'there', 'their', 'what', 'so', 'up', 'out', 'if', 'about', 'who', 'get', 'which', 'go', 'me', 'when', 'make', 'can', 'like', 'time', 'no', 'just', 'him', 'know', 'take', 'people', 'into', 'year', 'your', 'good', 'some', 'could', 'them', 'see', 'other', 'than', 'then', 'now', 'look', 'only', 'come', 'its', 'over', 'think', 'also', 'back', 'after', 'use', 'two', 'how', 'our', 'work', 'first', 'well', 'way', 'even', 'new', 'want', 'because', 'any', 'these', 'give', 'day', 'most', 'us', 'are', 'is', 'was', 'were', 'am', 'has', 'had', 'been', 'being', 'does', 'did', 'doing', 'vocabularylist', 'words', 'page']);
+    // ==================== 主應用程式 ====================
+    function App() {
+      const [words, setWords] = useState([]);
+      const [view, setView] = useState('import');
+      // 只有兩個抽卡模式：unmastered (未學+需複習) 與 all (全部單詞)
+      const [studyMode, setStudyMode] = useState('unmastered');
 
-    // 全球真實英語高頻率基準表 (Google 10,000 English Corpus)
-    window.REAL_WORLD_FREQ = new Map();
-    fetch('https://raw.githubusercontent.com/first20hours/google-10000-english/master/google-10000-english-no-swears.txt')
-// ... existing code ... -->
+      const [sessionList, setSessionList] = useState([]);
+      const [studyIndex, setStudyIndex] = useState(0);
+      const [isFlipped, setIsFlipped] = useState(false);
+      const [showSessionCompleteModal, setShowSessionCompleteModal] = useState(false);
+
+      const [definition, setDefinition] = useState(null);
+      const [isLoadingDef, setIsLoadingDef] = useState(false);
+
+      const [isParsing, setIsParsing] = useState(false);
+      const [parseStatus, setParseStatus] = useState('');
+      const [listPage, setListPage] = useState(1);
+      const [searchQuery, setSearchQuery] = useState('');
+      const [listFilter, setListFilter] = useState('all');
+      const [sortBy, setSortBy] = useState('default');
+
+      const [initialManualInput, setInitialManualInput] = useState('');
+      const [newWordInput, setNewWordInput] = useState('');
+
+      const [wordToDelete, setWordToDelete] = useState(null);
+      const [showClearConfirmModal, setShowClearConfirmModal] = useState(false);
+
+      const [activeDetailWord, setActiveDetailWord] = useState(null);
+      const [detailNoteInput, setDetailNoteInput] = useState('');
+      const [detailCustomTrans, setDetailCustomTrans] = useState('');
+      const [detailStatus, setDetailStatus] = useState('new');
+      const [detailDef, setDetailDef] = useState(null);
+      const [isLoadingDetailDef, setIsLoadingDetailDef] = useState(false);
+
+      const [user, setUser] = useState(null);
+      const [isSyncing, setIsSyncing] = useState(false);
+      const [authLoading, setAuthLoading] = useState(true);
+      const [isCloudReady, setIsCloudReady] = useState(false);
+
       const [isPreloading, setIsPreloading] = useState(false);
-      const [preloadStats, setPreloadStats] = useState({ current: 0, total: 0 });
+      const [preloadSpeed, setPreloadSpeed] = useState(0);
       const [cachedCount, setCachedCount] = useState(0);
+      const [freqLoaded, setFreqLoaded] = useState(false);
+
+      const [toastMsg, setToastMsg] = useState('');
+
       const preloadRef = useRef(false);
       const wakeLockRef = useRef(null);
       const currentCardWordRef = useRef('');
-      const [toastMsg, setToastMsg] = useState('');
       const toastTimerRef = useRef(null);
+      const fileInputRef = useRef(null);
+      const appendFileInputRef = useRef(null);
+      const hasLoadedInitialWordsRef = useRef(false);
 
       const LIST_PAGE_SIZE = 20;
-      const fileInputRef = useRef(null);
-      const appendFileInputRef = useRef(null); 
-      const LOCAL_STORAGE_KEY = 'dse_vocab_react_final_web_v42'; 
+      const LOCAL_STORAGE_KEY = 'dse_vocab_react_final_web_v42';
 
-      // 輕量非阻斷式提示訊息
+      // 輕量非阻斷提示訊息（取代 alert）
       const showToast = (msg) => {
         setToastMsg(msg);
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToastMsg(''), 3500);
       };
 
-      // 檢查單字是否已擁有有效翻譯快取
-// ... existing code ... -->
+      // 判斷快取是否有效（需至少有中文翻譯或英文解釋）
+      const hasValidCache = (wordStr) => {
+        if (!wordStr) return false;
+        const entry = window.memDictCache.get(wordStr.toLowerCase());
+        if (!entry) return false;
+        const hasZh = Boolean(entry.translation) || (Array.isArray(entry.richTranslation) && entry.richTranslation.length > 0);
+        const hasEn = Array.isArray(entry.enDef) && entry.enDef.length > 0;
+        // 若是單字，確認至少拿到了中文；若有中英都齊全最佳
+        return hasZh || hasEn;
+      };
+
+      const recountCachedWords = (wordList) => {
+        if (!Array.isArray(wordList) || wordList.length === 0) {
+          setCachedCount(0);
+          return 0;
+        }
+        let count = 0;
+        for (let i = 0; i < wordList.length; i++) {
+          if (hasValidCache(wordList[i].word)) count++;
+        }
+        setCachedCount(count);
+        return count;
+      };
+
+      // 啟動初始化：同時載入 IndexedDB 翻譯快取、現實世界詞頻庫、與本地字庫
       useEffect(() => {
+        let mounted = true;
+
+        // 1. 載入現實世界詞頻表
+        initRealWorldFreq().then(() => {
+          if (mounted && window.REAL_WORLD_FREQ.size > 0) setFreqLoaded(true);
+        });
+
+        // 2. 載入離線翻譯資料庫進記憶體
+        idb.loadAllToMemory().then(() => {
+          if (mounted) {
+            setWords(prev => {
+              recountCachedWords(prev);
+              return prev;
+            });
+          }
+        });
+
+        const loadLocalData = async () => {
+          // 優先嘗試從 IndexedDB 讀取完整單字庫（不限 5MB），若無則讀 localStorage
+          let loaded = await idb.loadWordList();
+          if (!Array.isArray(loaded) || loaded.length === 0) {
+            const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
+            if (saved) {
+              try {
+                const parsed = JSON.parse(saved);
+                if (Array.isArray(parsed) && parsed.length > 0) {
+                  loaded = parsed;
+                }
+              } catch (e) {}
+            }
+          }
+          if (mounted && Array.isArray(loaded) && loaded.length > 0) {
+            const cleanList = loaded.filter(w => w && w.word);
+            setWords(cleanList);
+            recountCachedWords(cleanList);
+            setView('stats');
+          }
+          hasLoadedInitialWordsRef.current = true;
+        };
+
+        if (auth) {
+          const unsubscribe = auth.onAuthStateChanged(async (currentUser) => {
+            if (!mounted) return;
+            setUser(currentUser);
+            if (currentUser && db) {
+              try {
+                const docSnap = await db.collection('users').doc(currentUser.uid).get();
+                if (docSnap.exists && Array.isArray(docSnap.data().words) && docSnap.data().words.length > 0) {
+                  const cloudWords = docSnap.data().words.filter(w => w && w.word);
+                  setWords(cloudWords);
+                  recountCachedWords(cloudWords);
+                  setIsCloudReady(true);
+                  setView('stats');
+                  hasLoadedInitialWordsRef.current = true;
+                } else {
+                  setIsCloudReady(true);
+                  await loadLocalData();
+                }
+              } catch (e) {
+                await loadLocalData();
+              }
+            } else {
+              await loadLocalData();
+            }
+            if (mounted) {
+              setAuthLoading(false);
+              setIsSyncing(false);
+            }
+          });
+          return () => {
+            mounted = false;
+            unsubscribe();
+          };
+        } else {
+          loadLocalData().then(() => {
+            if (mounted) setAuthLoading(false);
+          });
+          return () => { mounted = false; };
+        }
+      }, []);
+
+      // 單字清單變動時自動存檔（IndexedDB + localStorage + Firebase）
+      useEffect(() => {
+        if (!hasLoadedInitialWordsRef.current) return;
+        recountCachedWords(words);
         if (words.length > 0) {
           const safeWords = words.length > 15000 ? words.slice(0, 15000) : words;
-          try { localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(safeWords)); } catch(e) {}
-          if (user && db && isCloudReady) {
-            db.collection('users').doc(user.uid).set({ words: safeWords, updatedAt: new Date().toISOString() }).catch(e => {});
+          idb.saveWordList(safeWords);
+          try {
+            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(safeWords));
+          } catch (e) {
+            // 若超出 localStorage 上限，IndexedDB 仍完整保存
+          }
+          if (user && db && isCloudReady && safeWords.length <= 8000) {
+            db.collection('users').doc(user.uid).set({
+              words: safeWords,
+              updatedAt: new Date().toISOString()
+            }).catch(() => {});
           }
         }
-      }, [words, user, db, isCloudReady]);
-// ... existing code ... -->
+      }, [words, user, isCloudReady]);
+
+      // ==================== 登入 / 登出 ====================
+      const handleGoogleLogin = async () => {
+        if (!auth) {
+          showToast('⚠️ 雲端服務未啟用');
+          return;
+        }
+        setIsSyncing(true);
+        try {
+          const provider = new firebase.auth.GoogleAuthProvider();
+          await auth.signInWithPopup(provider);
+        } catch (e) {
+          try {
+            await auth.signInWithRedirect(new firebase.auth.GoogleAuthProvider());
+          } catch (err) {
+            setIsSyncing(false);
+            showToast('⚠️ 登入失敗，請稍後再試');
+          }
+        }
+      };
+
+      const handleLogout = async () => {
+        if (auth) {
+          await auth.signOut();
+          setUser(null);
+          setIsCloudReady(false);
+          setWords([]);
+          setView('import');
+          showToast('已登出帳號');
+        }
+      };
+
+      // ==================== 雙語字典核心引擎 (防卡死 + 雙備援) ====================
+      const POS_ZH_MAP = {
+        noun: '名詞',
+        verb: '動詞',
+        adjective: '形容詞',
+        adverb: '副詞',
+        preposition: '介詞',
+        pronoun: '代名詞',
+        conjunction: '連接詞',
+        interjection: '感嘆詞',
+        exclamation: '感嘆詞',
+        abbreviation: '縮寫',
+        determiner: '限定詞',
+        n: 'noun',
+        v: 'verb',
+        adj: 'adjective',
+        adv: 'adverb',
+        u: 'other'
+      };
+
+      // 抓取單一單字／片語的完整中英雙語解釋
+      const fetchWordData = async (wordStr, wordObj, onUpdate, options = {}) => {
+        const { isBulkPreload = false, clientIdx = 0 } = options;
+        const lowerWord = wordStr.trim().toLowerCase();
+        const isPhrase = lowerWord.includes(' ');
+
+        let currentData = {
+          translation: null,
+          richTranslation: [],
+          enDef: [],
+          phonetic: null
+        };
+
+        const cached = window.memDictCache.get(lowerWord);
+        if (cached) {
+          currentData = {
+            translation: cached.translation || null,
+            richTranslation: Array.isArray(cached.richTranslation) ? cached.richTranslation : [],
+            enDef: Array.isArray(cached.enDef) ? cached.enDef : [],
+            phonetic: cached.phonetic || null
+          };
+        }
+
+        if (wordObj && wordObj.customTrans) {
+          currentData.translation = wordObj.customTrans;
+        }
+
+        const hasZh = Boolean(currentData.translation) || currentData.richTranslation.length > 0;
+        const hasEn = currentData.enDef.length > 0;
+
+        // 只要快取已經完整（片語有中文、單字有中英），0 毫秒立刻返回
+        if (hasZh && (isPhrase || hasEn)) {
+          if (onUpdate) onUpdate({ ...currentData });
+          return { ok: true, data: currentData };
+        }
+
+        // 若已有部分資料（例如中文），先馬上更新畫面讓使用者不用等
+        if ((hasZh || hasEn) && onUpdate) {
+          onUpdate({ ...currentData });
+        }
+
+        let updated = false;
+        let rateLimited = false;
+
+        // 通道 1：Google Translate（單次請求同時拿繁中翻譯 + 詞性 + dt=md 英英定義 + 音標）
+        const clients = ['gtx', 'dict-chrome-ex'];
+        const chosenClient = clients[clientIdx % clients.length];
+        const gUrl = `https://translate.googleapis.com/translate_a/single?client=${chosenClient}&sl=en&tl=zh-TW&dt=t&dt=bd&dt=md&dt=rm&q=${encodeURIComponent(lowerWord)}`;
+
+        const tasks = [];
+
+        tasks.push(
+          fetchWithTimeout(gUrl, isBulkPreload ? 4500 : 3500)
+            .then(async (res) => {
+              if (res.status === 429) {
+                rateLimited = true;
+                return;
+              }
+              if (!res.ok) return;
+              const data = await res.json();
+              if (!Array.isArray(data)) return;
+
+              // 解析主翻譯
+              if (Array.isArray(data[0])) {
+                const mainParts = [];
+                for (let i = 0; i < data[0].length; i++) {
+                  if (data[0][i] && typeof data[0][i][0] === 'string') {
+                    mainParts.push(data[0][i][0]);
+                  }
+                  if (data[0][i] && typeof data[0][i][3] === 'string' && !currentData.phonetic) {
+                    currentData.phonetic = `/${data[0][i][3]}/`;
+                  }
+                }
+                const joined = mainParts.join('').trim();
+                if (joined && !(wordObj && wordObj.customTrans)) {
+                  currentData.translation = joined;
+                  updated = true;
+                }
+              }
+
+              // 解析分詞性中文翻譯 (dt=bd)
+              if (Array.isArray(data[1]) && data[1].length > 0) {
+                currentData.richTranslation = data[1]
+                  .filter(item => Array.isArray(item) && item[0])
+                  .map(item => ({
+                    pos: POS_ZH_MAP[String(item[0]).toLowerCase()] || item[0],
+                    terms: Array.isArray(item[1]) ? item[1].slice(0, 5) : []
+                  }))
+                  .filter(item => item.terms.length > 0);
+                if (currentData.richTranslation.length > 0) updated = true;
+              }
+
+              // 解析內建權威英英解釋 (dt=md)
+              if (Array.isArray(data[12]) && data[12].length > 0) {
+                const defs = [];
+                for (let i = 0; i < data[12].length && defs.length < 3; i++) {
+                  const group = data[12][i];
+                  if (Array.isArray(group) && Array.isArray(group[1]) && group[1][0] && group[1][0][0]) {
+                    defs.push({
+                      pos: group[0] || '',
+                      def: group[1][0][0]
+                    });
+                  }
+                }
+                if (defs.length > 0) {
+                  currentData.enDef = defs;
+                  updated = true;
+                }
+              }
+            })
+            .catch(() => {})
+        );
+
+        // 通道 2：若為單字且尚未有英英解釋，同時查詢超高速且不限流的 Datamuse WordNet 字典作為雙重保障
+        if (!isPhrase && !hasEn) {
+          tasks.push(
+            fetchWithTimeout(`https://api.datamuse.com/words?sp=${encodeURIComponent(lowerWord)}&md=d&max=1`, isBulkPreload ? 3500 : 2800)
+              .then(async (res) => {
+                if (!res.ok) return;
+                const list = await res.json();
+                if (Array.isArray(list) && list[0] && list[0].word && list[0].word.toLowerCase() === lowerWord && Array.isArray(list[0].defs)) {
+                  if (currentData.enDef.length === 0) {
+                    currentData.enDef = list[0].defs.slice(0, 3).map(raw => {
+                      const parts = raw.split('\t');
+                      const rawPos = parts[0] || '';
+                      return {
+                        pos: POS_ZH_MAP[rawPos] || rawPos,
+                        def: parts[1] || raw
+                      };
+                    });
+                    updated = true;
+                  }
+                }
+              })
+              .catch(() => {})
+          );
+        }
+
+        await Promise.allSettled(tasks);
+
+        // 通道 3：僅在即時翻卡／查看詳情且仍缺英文解釋或音標時，嘗試 dictionaryapi.dev 補齊（最多等 2.5 秒）
+        if (!isBulkPreload && !isPhrase && (currentData.enDef.length === 0 || !currentData.phonetic)) {
+          try {
+            const res = await fetchWithTimeout(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(lowerWord)}`, 2500);
+            if (res.ok) {
+              const data = await res.json();
+              if (Array.isArray(data) && data[0]) {
+                if (!currentData.phonetic) {
+                  const ph = data[0].phonetic || (data[0].phonetics && data[0].phonetics.find(p => p.text) && data[0].phonetics.find(p => p.text).text);
+                  if (ph) {
+                    currentData.phonetic = ph;
+                    updated = true;
+                  }
+                }
+                if (currentData.enDef.length === 0 && Array.isArray(data[0].meanings)) {
+                  currentData.enDef = data[0].meanings.slice(0, 3).map(m => ({
+                    pos: m.partOfSpeech,
+                    def: m.definitions && m.definitions[0] ? m.definitions[0].definition : ''
+                  })).filter(d => d.def);
+                  if (currentData.enDef.length > 0) updated = true;
+                }
+              }
+            }
+          } catch (e) {}
+        }
+
+        const nowHasValid = Boolean(currentData.translation) || currentData.richTranslation.length > 0 || currentData.enDef.length > 0;
+        if (updated && nowHasValid) {
+          // 儲存至記憶體與 IndexedDB（自訂翻譯不覆寫字典原翻譯）
+          const toStore = { ...currentData };
+          if (wordObj && wordObj.customTrans && cached && cached.translation) {
+            toStore.translation = cached.translation;
+          }
+          idb.set(lowerWord, toStore);
+        }
+
+        if (onUpdate) {
+          onUpdate({ ...currentData });
+        }
+
+        return { ok: nowHasValid, rateLimited, data: currentData };
+      };
+
+      // ==================== 專為「一行一個」格式打造的精準解析引擎 ====================
       const loadPdfJs = () => {
         return new Promise((resolve, reject) => {
           if (window.pdfjsLib) return resolve(window.pdfjsLib);
@@ -205,22 +808,23 @@
             window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
             resolve(window.pdfjsLib);
           };
-          script.onerror = () => reject(new Error("PDF套件載入失敗"));
+          script.onerror = () => reject(new Error("PDF 元件載入失敗"));
           document.head.appendChild(script);
         });
       };
 
-      // 🎯 專用「一行一個單字／片語」精準解析器（不拆片語、不過濾停用詞、保留原始大小寫與特殊符號）
       const parseLineByLine = (rawText, existingWords = [], isManualInput = false) => {
         const safeText = (rawText || '').replace(/^\uFEFF/, '');
-        const existingMap = new Map(
-          existingWords
-            .filter(w => w && w.word)
-            .map(w => [w.word.toLowerCase(), w])
-        );
+        const existingMap = new Map();
+        for (let i = 0; i < existingWords.length; i++) {
+          const item = existingWords[i];
+          if (item && item.word) {
+            existingMap.set(item.word.toLowerCase(), item);
+          }
+        }
 
         let rawLines = safeText.split(/\r?\n/);
-        // 若手動輸入只有單行且包含逗號或分號，也相容自動拆分
+        // 若手動輸入只有單行且以逗號或分號分隔，也貼心相容拆分
         if (isManualInput && rawLines.length === 1 && /[,;，；]/.test(rawLines[0])) {
           rawLines = rawLines[0].split(/[,;，；]+/);
         }
@@ -231,9 +835,9 @@
         for (let i = 0; i < rawLines.length; i++) {
           const cleaned = rawLines[i].trim().replace(/\s+/g, ' ');
           if (!cleaned) continue;
-          // 僅略過完全沒有英文字母的空白行、純頁碼或分隔線
+          // 僅略過完全沒有英文字母的空行、純數字頁碼或分隔線
           if (!/[a-zA-Z]/.test(cleaned)) continue;
-          if (cleaned.length > 80) continue;
+          if (cleaned.length > 90) continue;
 
           const key = cleaned.toLowerCase();
           if (!existingMap.has(key)) {
@@ -242,8 +846,7 @@
               status: 'new',
               note: '',
               customTrans: '',
-              viewCount: 0,
-              pdfFreq: 1
+              viewCount: 0
             });
             addedCount++;
             if (cleaned.includes(' ')) phraseCount++;
@@ -257,9 +860,8 @@
         };
       };
 
-      // 📄 檔案上傳處理：直接按行讀取 .txt / .csv / .pdf / 圖片，零誤判匯入
       const handleFileUpload = async (e, isAppending = false) => {
-        const file = e.target.files[0];
+        const file = e.target.files && e.target.files[0];
         if (!file) return;
 
         setIsParsing(true);
@@ -268,18 +870,19 @@
         try {
           let fullText = '';
           const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-          
+
           if (isPdf) {
             const buffer = await file.arrayBuffer();
             const pdfjs = await loadPdfJs();
             const pdf = await pdfjs.getDocument({ data: buffer }).promise;
             for (let i = 1; i <= pdf.numPages; i++) {
-              if (i % 5 === 0) setParseStatus(`讀取 PDF 頁面 (${i}/${pdf.numPages})...`);
+              if (i % 5 === 0 || i === 1) setParseStatus(`讀取 PDF 頁面 (${i}/${pdf.numPages})...`);
               const page = await pdf.getPage(i);
               const content = await page.getTextContent();
               let pageText = '';
               let lastY = null;
-              for (const item of content.items) {
+              for (let j = 0; j < content.items.length; j++) {
+                const item = content.items[j];
                 const y = item.transform ? Math.round(item.transform[5]) : null;
                 if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
                   pageText += '\n';
@@ -294,7 +897,7 @@
               }
               fullText += pageText + '\n';
             }
-          } else if (file.type.startsWith('image/')) {
+          } else if (file.type && file.type.startsWith('image/')) {
             setParseStatus('OCR 圖片辨識中...');
             const result = await Tesseract.recognize(file, 'eng');
             fullText = result.data.text;
@@ -308,7 +911,6 @@
             try {
               const existingList = isAppending ? words : [];
               const result = parseLineByLine(fullText, existingList, false);
-              
               if (result.words.length > 0) {
                 setWords(result.words);
                 setView(isAppending ? 'list' : 'stats');
@@ -318,20 +920,20 @@
                   showToast(`✅ 匯入完成！共 ${result.words.length} 筆詞彙（含 ${result.phraseCount} 個片語）`);
                 }
               } else {
-                showToast('⚠️ 檔案內未找到有效的英文單字或片語。');
+                showToast('⚠️ 檔案內未找到有效的英文單字或片語');
               }
             } catch (err) {
-              showToast('⚠️ 解析過程發生錯誤：' + err.message);
+              showToast('⚠️ 解析發生錯誤：' + err.message);
             }
-            
             setIsParsing(false);
             if (fileInputRef.current) fileInputRef.current.value = '';
             if (appendFileInputRef.current) appendFileInputRef.current.value = '';
           }, 50);
-          
         } catch (err) {
           showToast('⚠️ 檔案讀取失敗：' + err.message);
           setIsParsing(false);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+          if (appendFileInputRef.current) appendFileInputRef.current.value = '';
         }
       };
 
@@ -344,27 +946,440 @@
           setView('stats');
           showToast(`✅ 建立完成！共 ${result.words.length} 筆詞彙（含 ${result.phraseCount} 個片語）`);
         } else {
-          showToast('⚠️ 找不到有效的單字或短語！');
+          showToast('⚠️ 找不到有效的單字或短語');
         }
       };
-// ... existing code ... -->
-          <div className="w-full bg-white rounded-3xl shadow-xl p-6 border flex flex-col items-center mb-6">
-            <input type="file" ref={fileInputRef} onChange={(e) => handleFileUpload(e, false)} accept=".txt,.csv,.pdf,image/*" className="hidden" />
-            <button onClick={() => fileInputRef.current.click()} disabled={isParsing} className="w-full py-3 bg-gray-800 text-white font-bold rounded-xl shadow cursor-pointer">
-              {isParsing ? parseStatus : "上傳 TXT / PDF（一行一個單字或片語）"}
-            </button>
-            <p className="text-[10px] text-gray-400 mt-3 text-center">✨ 專為「一行一個詞彙」格式打造：100% 精準保留單字、片語、連字號與縮寫</p>
+
+      const handleAddWordFromList = () => {
+        const cleaned = newWordInput.trim().replace(/\s+/g, ' ');
+        if (!cleaned) return;
+        if (words.some(existing => existing.word.toLowerCase() === cleaned.toLowerCase())) {
+          showToast('⚠️ 字庫中已有此單字！');
+          return;
+        }
+        const newObj = { word: cleaned, status: 'new', note: '', customTrans: '', viewCount: 0 };
+        setWords(prev => [newObj, ...prev]);
+        setNewWordInput('');
+        showToast(`✅ 成功新增：${cleaned}`);
+      };
+
+      // ==================== 現實世界頻率加權抽卡引擎 ====================
+      const startStudySession = () => {
+        let pool = [];
+        if (studyMode === 'unmastered') {
+          pool = words.filter(w => w && (w.status === 'new' || w.status === 'review'));
+        } else {
+          pool = words.filter(w => w && w.word);
+        }
+
+        if (pool.length === 0) {
+          showToast('🎉 此範圍內沒有需要學習的單字了！');
+          return;
+        }
+
+        const selected = [];
+        const poolCopy = [...pool];
+        const sessionSize = Math.min(20, poolCopy.length);
+
+        while (selected.length < sessionSize && poolCopy.length > 0) {
+          let totalWeight = 0;
+          const weights = new Array(poolCopy.length);
+
+          for (let i = 0; i < poolCopy.length; i++) {
+            const w = poolCopy[i];
+            const realScore = getRealWorldScore(w.word); // 15 ~ 100
+            const reviewBoost = w.status === 'review' ? 2.2 : 1.0;
+            const seenPenalty = Math.pow((w.viewCount || 0) + 1, 1.5);
+            const weight = (Math.pow(realScore, 1.65) * reviewBoost) / seenPenalty;
+            weights[i] = weight;
+            totalWeight += weight;
+          }
+
+          let r = Math.random() * totalWeight;
+          let pickedIdx = poolCopy.length - 1;
+          for (let i = 0; i < poolCopy.length; i++) {
+            r -= weights[i];
+            if (r <= 0) {
+              pickedIdx = i;
+              break;
+            }
+          }
+
+          selected.push(poolCopy[pickedIdx]);
+          poolCopy.splice(pickedIdx, 1);
+        }
+
+        setSessionList(selected);
+        setStudyIndex(0);
+        setIsFlipped(false);
+        setDefinition(null);
+        setIsLoadingDef(false);
+        setView('study');
+
+        // 背景靜默預載整個回合 20 張字卡的翻譯，翻開 0 延遲
+        (async () => {
+          for (let i = 0; i < selected.length; i++) {
+            const item = selected[i];
+            if (!hasValidCache(item.word)) {
+              await fetchWordData(item.word, item, null, { isBulkPreload: false, clientIdx: i });
+              await new Promise(res => setTimeout(res, 80));
+            }
+          }
+          idb.flush();
+          recountCachedWords(words);
+        })();
+      };
+
+      // ==================== 翻卡、發音、標記狀態 ====================
+      const speakWord = (wordStr, accent = 'US', e) => {
+        if (e) e.stopPropagation();
+        if ('speechSynthesis' in window) {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(wordStr);
+          utter.lang = accent === 'UK' ? 'en-GB' : 'en-US';
+          window.speechSynthesis.speak(utter);
+        }
+      };
+
+      const handleFlip = () => {
+        if (!sessionList.length || !sessionList[studyIndex]) return;
+        const currentObj = sessionList[studyIndex];
+        const lower = currentObj.word.toLowerCase();
+
+        if (!isFlipped) {
+          currentCardWordRef.current = lower;
+          const cached = window.memDictCache.get(lower);
+
+          if (cached && (cached.translation || (cached.richTranslation && cached.richTranslation.length > 0))) {
+            // ⚡ 0 毫秒瞬間同步渲染
+            const instantData = {
+              ...cached,
+              translation: currentObj.customTrans || cached.translation
+            };
+            setDefinition(instantData);
+            setIsLoadingDef(false);
+            setIsFlipped(true);
+
+            // 若單字剛好缺英文解釋或音標，在背景無感補齊
+            if (!lower.includes(' ') && (!cached.enDef || cached.enDef.length === 0)) {
+              fetchWordData(currentObj.word, currentObj, (updated) => {
+                if (currentCardWordRef.current === lower) setDefinition(updated);
+              }, { isBulkPreload: false });
+            }
+          } else {
+            setIsFlipped(true);
+            setDefinition(null);
+            setIsLoadingDef(true);
+            fetchWordData(currentObj.word, currentObj, (data) => {
+              if (currentCardWordRef.current === lower) {
+                setDefinition(data);
+                setIsLoadingDef(false);
+              }
+            }, { isBulkPreload: false }).then(() => {
+              if (currentCardWordRef.current === lower) setIsLoadingDef(false);
+            });
+          }
+        } else {
+          setIsFlipped(false);
+        }
+      };
+
+      const handleMarkCard = (status, e) => {
+        if (e) e.stopPropagation();
+        if (sessionList.length === 0) return;
+        const currentW = sessionList[studyIndex];
+        if (currentW) {
+          setWords(prev => prev.map(w =>
+            w.word === currentW.word
+              ? { ...w, status: status, viewCount: (w.viewCount || 0) + 1 }
+              : w
+          ));
+        }
+        setIsFlipped(false);
+        setDefinition(null);
+        if (studyIndex < sessionList.length - 1) {
+          setStudyIndex(prev => prev + 1);
+        } else {
+          setShowSessionCompleteModal(true);
+        }
+      };
+
+      // ==================== 穩定不卡死 6 通道極速批次下載 ====================
+      const startPreload = async () => {
+        const uncachedWords = words.filter(w => w && w.word && !hasValidCache(w.word));
+        if (uncachedWords.length === 0) {
+          showToast('🎉 所有單字的雙語翻譯皆已下載完畢！');
+          return;
+        }
+
+        setIsPreloading(true);
+        preloadRef.current = true;
+        setPreloadSpeed(0);
+
+        try {
+          if ('wakeLock' in navigator) {
+            wakeLockRef.current = await navigator.wakeLock.request('screen');
+          }
+        } catch (e) {}
+
+        const CONCURRENCY = 6; // 兼顧極速與不觸發 Google 429 封鎖的黃金並發數
+        let cursor = 0;
+        let sessionDownloaded = 0;
+        let consecutiveRateLimits = 0;
+        const startTime = Date.now();
+
+        // 每 300ms 節流刷新一次 UI 進度條，避免 React 過度重繪造成手機發燙卡頓
+        const uiTimer = setInterval(() => {
+          recountCachedWords(words);
+          const elapsedSec = Math.max(1, (Date.now() - startTime) / 1000);
+          setPreloadSpeed(Math.round((sessionDownloaded / elapsedSec) * 10) / 10);
+        }, 300);
+
+        const worker = async (workerId) => {
+          while (preloadRef.current) {
+            const i = cursor++;
+            if (i >= uncachedWords.length) break;
+
+            const wObj = uncachedWords[i];
+            const res = await fetchWordData(wObj.word, wObj, null, {
+              isBulkPreload: true,
+              clientIdx: workerId + i
+            });
+
+            if (res.rateLimited) {
+              consecutiveRateLimits++;
+              // 遇到限流時動態退避，避免卡死
+              const backoff = Math.min(3000, 400 * consecutiveRateLimits);
+              await new Promise(r => setTimeout(r, backoff));
+              // 重試一次
+              if (preloadRef.current) {
+                const retryRes = await fetchWordData(wObj.word, wObj, null, {
+                  isBulkPreload: true,
+                  clientIdx: workerId + i + 1
+                });
+                if (retryRes.ok) {
+                  sessionDownloaded++;
+                  consecutiveRateLimits = Math.max(0, consecutiveRateLimits - 1);
+                }
+              }
+            } else {
+              if (res.ok) sessionDownloaded++;
+              consecutiveRateLimits = Math.max(0, consecutiveRateLimits - 1);
+              // 輕微間隔保持連線穩定
+              await new Promise(r => setTimeout(r, 70));
+            }
+          }
+        };
+
+        const workers = [];
+        for (let w = 0; w < CONCURRENCY; w++) {
+          workers.push(worker(w));
+        }
+        await Promise.all(workers);
+
+        clearInterval(uiTimer);
+        await idb.flush();
+        const finalCached = recountCachedWords(words);
+        setIsPreloading(false);
+        setPreloadSpeed(0);
+
+        if (wakeLockRef.current) {
+          wakeLockRef.current.release().catch(() => {});
+          wakeLockRef.current = null;
+        }
+
+        if (preloadRef.current) {
+          preloadRef.current = false;
+          if (finalCached >= words.length) {
+            showToast('🎉 全部雙語翻譯下載完成並已永久保存！');
+          } else {
+            showToast(`✅ 本次已儲存 ${sessionDownloaded} 字，剩餘可隨時續傳！`);
+          }
+        } else {
+          showToast('⏸️ 已暫停下載，進度已永久保存');
+        }
+      };
+
+      const stopPreload = async () => {
+        preloadRef.current = false;
+        setIsPreloading(false);
+        await idb.flush();
+        recountCachedWords(words);
+      };
+
+      // ==================== 詳情彈窗 & 字庫管理 ====================
+      const openWordDetail = async (item) => {
+        setActiveDetailWord(item);
+        setDetailNoteInput(item.note || '');
+        setDetailCustomTrans(item.customTrans || '');
+        setDetailStatus(item.status);
+
+        const lower = item.word.toLowerCase();
+        const cached = window.memDictCache.get(lower);
+        if (cached) {
+          setDetailDef({
+            ...cached,
+            translation: item.customTrans || cached.translation
+          });
+          setIsLoadingDetailDef(false);
+        } else {
+          setDetailDef(null);
+          setIsLoadingDetailDef(true);
+        }
+
+        await fetchWordData(item.word, item, (data) => {
+          setDetailDef(data);
+          setIsLoadingDetailDef(false);
+        }, { isBulkPreload: false });
+        setIsLoadingDetailDef(false);
+      };
+
+      const saveWordDetail = () => {
+        if (!activeDetailWord) return;
+        setWords(prev => prev.map(w =>
+          w.word === activeDetailWord.word
+            ? { ...w, note: detailNoteInput, customTrans: detailCustomTrans, status: detailStatus }
+            : w
+        ));
+        setActiveDetailWord(null);
+        showToast('💾 修改已儲存');
+      };
+
+      const changeWordStatus = (wordStr, newStatus) => {
+        setWords(prev => prev.map(w => w.word === wordStr ? { ...w, status: newStatus } : w));
+      };
+
+      const confirmDelete = () => {
+        if (!wordToDelete) return;
+        setWords(prev => prev.filter(w => w.word !== wordToDelete));
+        setWordToDelete(null);
+        showToast('🗑️ 已刪除該詞彙');
+      };
+
+      const executeClearAll = async () => {
+        if (isPreloading) await stopPreload();
+        setWords([]);
+        setCachedCount(0);
+        localStorage.removeItem(LOCAL_STORAGE_KEY);
+        await idb.saveWordList([]);
+        if (user && db && isCloudReady) {
+          db.collection('users').doc(user.uid).set({ words: [], updatedAt: new Date().toISOString() }).catch(() => {});
+        }
+        setShowClearConfirmModal(false);
+        setView('import');
+        showToast('✅ 已清空單字清單（離線翻譯快取已完整保留）');
+      };
+
+      // ==================== 共用雙語渲染元件 ====================
+      const renderRichChinese = (defObj) => {
+        if (!defObj) return <div className="text-xs text-gray-400">暫無中文解釋</div>;
+        const hasRich = Array.isArray(defObj.richTranslation) && defObj.richTranslation.length > 0;
+        return (
+          <div>
+            {defObj.translation && (
+              <div className="font-bold text-indigo-950 text-base mb-2 leading-snug">
+                {defObj.translation}
+              </div>
+            )}
+            {hasRich && (
+              <div className="space-y-1.5">
+                {defObj.richTranslation.map((rt, i) => (
+                  <div key={i} className="leading-snug">
+                    <span className="inline-block bg-indigo-100 text-indigo-700 text-[10px] px-1.5 py-0.5 rounded font-bold mr-2 align-middle">
+                      {rt.pos}
+                    </span>
+                    <span className="text-indigo-900 text-xs font-semibold align-middle">
+                      {(rt.terms || []).join('、')}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {!defObj.translation && !hasRich && (
+              <div className="text-xs text-gray-400">暫無翻譯資料（請檢查網路連線）</div>
+            )}
+          </div>
+        );
+      };
+
+      const renderRichEnglish = (defObj, isPhrase) => {
+        if (!defObj) return <p className="text-xs text-gray-400">暫無英文解釋</p>;
+        if (Array.isArray(defObj.enDef) && defObj.enDef.length > 0) {
+          return (
+            <div className="space-y-2">
+              {defObj.enDef.map((ed, i) => (
+                <div key={i} className="leading-relaxed">
+                  {ed.pos && (
+                    <span className="inline-block bg-gray-200 text-gray-700 text-[10px] px-1.5 py-0.5 rounded font-bold mr-2 align-middle">
+                      {ed.pos}
+                    </span>
+                  )}
+                  <span className="text-gray-700 text-xs font-medium align-middle">
+                    {ed.def}
+                  </span>
+                </div>
+              ))}
+            </div>
+          );
+        }
+        if (isPhrase) {
+          return <p className="text-xs text-gray-400 leading-relaxed">片語／慣用語通常無單一英英詞典釋義，請參考上方繁體中文解釋。</p>;
+        }
+        return <p className="text-xs text-gray-400 leading-relaxed">目前字典暫無此字的詳細英英解釋，請參考上方中文翻譯。</p>;
+      };
+
+      // ==================== 頁面 1：匯入畫面 ====================
+      const renderImport = () => (
+        <div className="flex flex-col items-center justify-center min-h-[75vh] py-6">
+          <div className="w-full bg-indigo-50/70 p-5 rounded-3xl shadow-sm border border-indigo-100 flex flex-col items-center mb-5">
+            <div className="text-3xl mb-1.5">☁️</div>
+            <h3 className="text-base font-bold text-gray-800 mb-1">雲端進度同步</h3>
+            {authLoading ? (
+              <div className="text-indigo-500 text-xs font-bold py-2">檢查登入狀態中...</div>
+            ) : user ? (
+              <div className="flex flex-col items-center w-full gap-2 mt-1">
+                <span className="text-xs font-bold text-green-600">✅ 已登入：{user.email}</span>
+                <button onClick={handleLogout} className="w-full py-2 bg-white text-gray-700 border rounded-xl text-xs font-bold cursor-pointer">
+                  登出帳號
+                </button>
+              </div>
+            ) : (
+              <button onClick={handleGoogleLogin} disabled={isSyncing} className="w-full mt-2 py-2.5 bg-indigo-600 text-white rounded-xl text-sm font-bold shadow cursor-pointer disabled:opacity-60">
+                {isSyncing ? '連線登入中...' : '使用 Google 帳號登入'}
+              </button>
+            )}
           </div>
 
-          <div className="w-full bg-white rounded-3xl shadow-xl p-6 border flex flex-col items-center">
-            <label className="text-xs font-bold text-gray-700 w-full mb-2">✍️ 直接貼上或輸入（建議一行一個）：</label>
-            <textarea 
-              value={initialManualInput} 
-              onChange={(e) => setInitialManualInput(e.target.value)}
-              placeholder={"例如（一行一個）：\naccept\nmug's game\na fly in the ointment"} 
-              className="w-full text-xs p-3 bg-gray-50 border border-gray-200 rounded-xl outline-none resize-none h-24 mb-3"
+          <div className="w-full bg-white rounded-3xl shadow-md p-6 border border-gray-100 flex flex-col items-center mb-5">
+            <div className="text-3xl mb-2">📄</div>
+            <input
+              type="file"
+              ref={fileInputRef}
+              onChange={(e) => handleFileUpload(e, false)}
+              accept=".txt,.csv,.pdf,image/*"
+              className="hidden"
             />
-            <button 
+            <button
+              onClick={() => fileInputRef.current && fileInputRef.current.click()}
+              disabled={isParsing}
+              className="w-full py-3.5 px-4 bg-gray-900 hover:bg-gray-800 text-white font-bold rounded-2xl shadow transition cursor-pointer text-sm disabled:opacity-60"
+            >
+              {isParsing ? parseStatus : '上傳 TXT / PDF（一行一個單字或片語）'}
+            </button>
+            <p className="text-[11px] text-gray-400 mt-3 text-center leading-relaxed">
+              ✨ 專為「一行一個詞彙」格式打造<br />100% 精準保留所有單字、片語、連字號與大小寫
+            </p>
+          </div>
+
+          <div className="w-full bg-white rounded-3xl shadow-md p-6 border border-gray-100 flex flex-col items-center">
+            <label className="text-xs font-bold text-gray-700 w-full mb-2">✍️ 直接貼上或輸入（建議一行一個）：</label>
+            <textarea
+              value={initialManualInput}
+              onChange={(e) => setInitialManualInput(e.target.value)}
+              placeholder={"例如（一行一個）：\naccept\nmug's game\na fly in the ointment"}
+              className="w-full text-xs p-3 bg-gray-50 border border-gray-200 rounded-xl outline-none focus:border-indigo-400 resize-none h-24 mb-3"
+            />
+            <button
               onClick={handleInitialManualInputSubmit}
               disabled={!initialManualInput.trim() || isParsing}
               className="w-full py-2.5 px-6 bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold rounded-xl hover:bg-indigo-100 transition text-sm disabled:opacity-50 cursor-pointer"
@@ -374,91 +1389,691 @@
           </div>
         </div>
       );
-// ... existing code ... -->
-            <div className="bg-white p-3 rounded-xl shadow-sm border mb-3 flex gap-2 items-center">
-              <input type="text" placeholder="手動新增單字或片語..." value={newWordInput} onChange={(e) => setNewWordInput(e.target.value)} className="flex-1 p-2 text-xs border border-gray-300 rounded-lg outline-none font-semibold text-indigo-900" />
-              <button onClick={handleAddWordFromList} className="px-3 py-2 bg-indigo-600 text-white font-bold rounded-lg text-xs shadow cursor-pointer">➕ 新增</button>
-              
-              <input type="file" ref={appendFileInputRef} onChange={(e) => handleFileUpload(e, true)} accept=".txt,.csv,.pdf,image/*" className="hidden" />
-              <button onClick={() => appendFileInputRef.current.click()} disabled={isParsing} className="px-3 py-2 bg-green-600 text-white font-bold rounded-lg text-xs shadow cursor-pointer whitespace-nowrap">
-                📄 檔案追加
+
+      // ==================== 頁面 2：統計與學習主控台 ====================
+      const renderStats = () => {
+        const known = words.filter(w => w && w.status === 'known').length;
+        const review = words.filter(w => w && w.status === 'review').length;
+        const newWords = words.filter(w => w && w.status === 'new').length;
+        const total = words.length;
+        const cachePercent = total > 0 ? Math.min(100, Math.round((cachedCount / total) * 100)) : 0;
+        const remainingToDownload = Math.max(0, total - cachedCount);
+
+        return (
+          <div className="flex flex-col items-center py-6 w-full">
+            <div className="text-4xl mb-2">🏆</div>
+            <h2 className="text-xl font-black text-gray-800 mb-5">學習進度總覽</h2>
+
+            <div className="grid grid-cols-3 gap-3 w-full mb-5">
+              <div className="bg-white p-3.5 rounded-2xl shadow-sm text-center border-t-4 border-emerald-500">
+                <p className="text-[11px] font-semibold text-gray-400">已掌握</p>
+                <p className="text-2xl font-black text-emerald-600 mt-1">{known}</p>
+              </div>
+              <div className="bg-white p-3.5 rounded-2xl shadow-sm text-center border-t-4 border-orange-500">
+                <p className="text-[11px] font-semibold text-gray-400">需複習</p>
+                <p className="text-2xl font-black text-orange-500 mt-1">{review}</p>
+              </div>
+              <div className="bg-white p-3.5 rounded-2xl shadow-sm text-center border-t-4 border-slate-400">
+                <p className="text-[11px] font-semibold text-gray-400">未學</p>
+                <p className="text-2xl font-black text-slate-700 mt-1">{newWords}</p>
+              </div>
+            </div>
+
+            <div className="w-full flex flex-col gap-3.5">
+              {/* 離線雙語字庫永久進度卡 */}
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100">
+                <div className="flex justify-between items-center mb-2">
+                  <span className="text-xs font-bold text-gray-700">📥 離線雙語字庫（重刷永久保留）：</span>
+                  <span className="text-xs font-extrabold text-emerald-600">
+                    {cachedCount} / {total} ({cachePercent}%)
+                  </span>
+                </div>
+                <div className="w-full bg-gray-100 rounded-full h-2.5 mb-3 overflow-hidden">
+                  <div
+                    className="bg-emerald-500 h-full transition-all duration-300 rounded-full"
+                    style={{ width: `${cachePercent}%` }}
+                  ></div>
+                </div>
+
+                {isPreloading ? (
+                  <div className="w-full bg-indigo-50/70 p-3 rounded-xl border border-indigo-100">
+                    <div className="flex justify-between text-[11px] font-bold text-indigo-700 mb-2">
+                      <span>⚡ 6 通道穩定並發下載中...</span>
+                      <span>{preloadSpeed > 0 ? `${preloadSpeed} 字/秒` : '連線中...'}</span>
+                    </div>
+                    <button
+                      onClick={stopPreload}
+                      className="w-full py-2.5 bg-red-50 text-red-600 border border-red-200 font-bold rounded-xl text-xs cursor-pointer"
+                    >
+                      ⏸️ 暫停下載（進度已自動保存）
+                    </button>
+                  </div>
+                ) : remainingToDownload > 0 ? (
+                  <button
+                    onClick={startPreload}
+                    className="w-full py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold rounded-xl text-xs transition cursor-pointer"
+                  >
+                    ⚡ {cachedCount > 0 ? `繼續極速下載剩餘翻譯 (${remainingToDownload} 字)` : `開始下載離線中英雙語翻譯 (${remainingToDownload} 字)`}
+                  </button>
+                ) : (
+                  <div className="w-full py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold rounded-xl text-xs text-center">
+                    ✅ 全部雙語解釋已離線就緒，翻卡 0 延遲！
+                  </div>
+                )}
+              </div>
+
+              {/* 2 選 1 現實頻率抽卡設定 */}
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100">
+                <div className="flex justify-between items-center mb-2">
+                  <label className="text-xs font-bold text-gray-700">🎯 抽取 20 單字回合（現實頻率加權）：</label>
+                  {freqLoaded && (
+                    <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full">
+                      🌍 詞頻庫已就緒
+                    </span>
+                  )}
+                </div>
+                <select
+                  value={studyMode}
+                  onChange={(e) => setStudyMode(e.target.value)}
+                  className="w-full p-3 text-sm border border-indigo-200 rounded-xl outline-none bg-indigo-50/60 text-indigo-950 font-bold cursor-pointer mb-3"
+                >
+                  <option value="unmastered">🎯 未學習與需複習（按現實頻率優先）</option>
+                  <option value="all">🌐 全部單詞（按現實頻率優先）</option>
+                </select>
+                <button
+                  onClick={startStudySession}
+                  className="w-full py-3.5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white font-extrabold rounded-xl text-sm shadow-md transition cursor-pointer"
+                >
+                  ▶ 開始 20 字高頻學習回合
+                </button>
+              </div>
+
+              <button
+                onClick={() => { setListPage(1); setView('list'); }}
+                className="w-full py-3 bg-white hover:bg-gray-50 border border-gray-200 text-gray-700 font-bold rounded-2xl text-xs shadow-sm cursor-pointer"
+              >
+                📋 進入字庫管理（搜尋、追加檔案、查字典）
+              </button>
+
+              <button
+                onClick={() => setShowClearConfirmModal(true)}
+                className="w-full mt-1 py-2 text-red-500 font-bold text-xs underline cursor-pointer"
+              >
+                清空單字清單（保留離線翻譯快取）
               </button>
             </div>
-// ... existing code ... -->
+          </div>
+        );
+      };
+
+      // ==================== 頁面 3：翻卡學習介面 ====================
+      const renderStudy = () => {
+        if (!words || words.length === 0 || sessionList.length === 0) {
+          return (
+            <div className="py-20 text-center">
+              <p className="text-sm text-gray-500 mb-4">目前沒有可溫習的單字</p>
+              <button onClick={() => setView('stats')} className="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold">
+                返回統計
+              </button>
+            </div>
+          );
+        }
+
+        const currentWordObj = sessionList[studyIndex];
+        const progress = Math.round(((studyIndex + 1) / sessionList.length) * 100);
+        const isPhrase = currentWordObj.word.includes(' ');
+        const freqScore = getRealWorldScore(currentWordObj.word);
+
+        return (
+          <div className="flex flex-col items-center w-full py-4 min-h-[82vh]">
+            <div className="w-full flex justify-between items-center mb-3">
+              <button
+                onClick={() => setView('stats')}
+                className="text-indigo-600 font-bold px-3.5 py-1.5 bg-indigo-50 rounded-xl text-xs cursor-pointer"
+              >
+                暫停學習
+              </button>
+              <div className="text-gray-600 text-xs font-mono font-bold bg-white px-3 py-1.5 rounded-xl border border-gray-200 shadow-xs">
+                {studyIndex + 1} / {sessionList.length}
+              </div>
+            </div>
+
+            <div className="w-full bg-gray-200 rounded-full h-2 mb-5 overflow-hidden">
+              <div
+                className="bg-indigo-600 h-full transition-all duration-300 rounded-full"
+                style={{ width: `${progress}%` }}
+              ></div>
+            </div>
+
+            {/* 字卡本體 */}
+            <div className="w-full bg-white rounded-[2rem] shadow-xl border border-gray-100 min-h-[380px] flex flex-col p-6 relative">
+              {!isFlipped ? (
+                <div
+                  className="text-center w-full flex flex-col items-center justify-center flex-grow cursor-pointer select-none"
+                  onClick={handleFlip}
+                >
+                  <div className="absolute top-4 right-4 flex gap-1.5">
+                    {currentWordObj.status === 'review' && (
+                      <span className="bg-orange-50 text-orange-600 border border-orange-200 text-[10px] font-bold px-2 py-0.5 rounded-lg">
+                        🔄 錯題
+                      </span>
+                    )}
+                    {isPhrase ? (
+                      <span className="bg-purple-50 text-purple-600 border border-purple-200 text-[10px] font-bold px-2 py-0.5 rounded-lg">
+                        🧩 片語
+                      </span>
+                    ) : freqScore >= 50 ? (
+                      <span className="bg-rose-50 text-rose-600 border border-rose-200 text-[10px] font-bold px-2 py-0.5 rounded-lg">
+                        🔥 高頻 {freqScore}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <span className="text-[11px] text-indigo-500 font-bold mb-4 bg-indigo-50 px-3 py-1 rounded-full">
+                    點擊卡片翻面看中英解釋
+                  </span>
+
+                  <h1 className="text-3xl sm:text-4xl font-black text-gray-900 mb-6 leading-tight break-words px-2">
+                    {currentWordObj.word}
+                  </h1>
+
+                  <div className="flex gap-3 justify-center">
+                    <button
+                      onClick={(e) => speakWord(currentWordObj.word, 'UK', e)}
+                      className="px-4 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-bold shadow-xs cursor-pointer"
+                    >
+                      🇬🇧 英式發音
+                    </button>
+                    <button
+                      onClick={(e) => speakWord(currentWordObj.word, 'US', e)}
+                      className="px-4 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-bold shadow-xs cursor-pointer"
+                    >
+                      🇺🇸 美式發音
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="w-full flex-grow flex flex-col text-left">
+                  <div className="flex justify-between items-start border-b border-gray-100 pb-3 mb-3">
+                    <div className="pr-2">
+                      <h1 className="text-2xl font-black text-gray-900 leading-tight break-words">
+                        {currentWordObj.word}
+                      </h1>
+                      {definition && definition.phonetic && (
+                        <span className="text-xs font-mono text-gray-500 block mt-1">
+                          {definition.phonetic}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex gap-1.5 shrink-0">
+                      <button
+                        onClick={(e) => speakWord(currentWordObj.word, 'UK', e)}
+                        className="px-2.5 py-1.5 bg-indigo-50 text-indigo-700 rounded-lg text-xs font-bold cursor-pointer"
+                      >
+                        🇬🇧
+                      </button>
+                      <button
+                        onClick={(e) => speakWord(currentWordObj.word, 'US', e)}
+                        className="px-2.5 py-1.5 bg-indigo-50 text-indigo-700 rounded-lg text-xs font-bold cursor-pointer"
+                      >
+                        🇺🇸
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 預設同時顯示中英雙語解釋 */}
+                  <div className="flex-grow overflow-y-auto text-sm space-y-3 max-h-[260px] pr-1">
+                    {isLoadingDef && !definition ? (
+                      <div className="flex flex-col items-center justify-center py-10 text-indigo-500">
+                        <div className="w-7 h-7 border-3 border-indigo-200 border-t-indigo-600 rounded-full animate-spin mb-2"></div>
+                        <span className="text-xs font-bold">載入雙語解釋中...</span>
+                      </div>
+                    ) : (
+                      <div>
+                        <div className="bg-indigo-50/60 p-3.5 rounded-2xl border border-indigo-100 mb-3">
+                          <div className="text-[10px] text-indigo-500 font-extrabold mb-1.5 uppercase tracking-wider">
+                            繁體中文解釋
+                          </div>
+                          {renderRichChinese(definition)}
+                        </div>
+                        <div className="bg-slate-50 p-3.5 rounded-2xl border border-gray-200">
+                          <div className="text-[10px] text-gray-500 font-extrabold mb-1.5 uppercase tracking-wider">
+                            English Definition
+                          </div>
+                          {renderRichEnglish(definition, isPhrase)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {currentWordObj.note && (
+                    <div className="mt-3 text-xs text-amber-700 font-bold bg-amber-50 border border-amber-200 p-2.5 rounded-xl">
+                      📝 {currentWordObj.note}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 底部操作按鈕 */}
+            <div className="w-full flex justify-between mt-5 gap-2.5">
+              <button
+                onClick={(e) => handleMarkCard('review', e)}
+                className="flex-1 bg-white hover:bg-orange-50 border-2 border-orange-200 text-orange-600 font-extrabold py-3.5 rounded-2xl text-xs shadow-xs cursor-pointer"
+              >
+                🔄 忘記了
+              </button>
+              <button
+                onClick={(e) => handleMarkCard(currentWordObj.status || 'new', e)}
+                className="flex-1 bg-white hover:bg-gray-50 border-2 border-gray-200 text-gray-600 font-extrabold py-3.5 rounded-2xl text-xs shadow-xs cursor-pointer"
+              >
+                ⏭ 跳過
+              </button>
+              <button
+                onClick={(e) => handleMarkCard('known', e)}
+                className="flex-1 bg-white hover:bg-emerald-50 border-2 border-emerald-200 text-emerald-600 font-extrabold py-3.5 rounded-2xl text-xs shadow-xs cursor-pointer"
+              >
+                ✅ 記得
+              </button>
+            </div>
+          </div>
+        );
+      };
+
+      // ==================== 頁面 4：字庫管理 ====================
+      const filteredAndSortedList = useMemo(() => {
+        const q = searchQuery.trim().toLowerCase();
+        const filtered = words.filter(w => {
+          if (!w || !w.word) return false;
+          const matchSearch =
+            !q ||
+            w.word.toLowerCase().includes(q) ||
+            (w.note && w.note.toLowerCase().includes(q)) ||
+            (w.customTrans && w.customTrans.toLowerCase().includes(q));
+          let matchStatus = true;
+          if (listFilter === 'unmastered') matchStatus = w.status === 'new' || w.status === 'review';
+          else if (listFilter === 'has_note') matchStatus = Boolean(w.note && w.note.trim());
+          else if (listFilter !== 'all') matchStatus = w.status === listFilter;
+          return matchSearch && matchStatus;
+        });
+
+        if (sortBy === 'freq') {
+          return [...filtered].sort((a, b) => getRealWorldScore(b.word) - getRealWorldScore(a.word));
+        }
+        if (sortBy === 'alpha') {
+          return [...filtered].sort((a, b) => a.word.localeCompare(b.word));
+        }
+        return filtered;
+      }, [words, searchQuery, listFilter, sortBy, freqLoaded]);
+
+      const renderList = () => {
+        const totalPages = Math.ceil(filteredAndSortedList.length / LIST_PAGE_SIZE) || 1;
+        const validPage = Math.min(listPage, totalPages);
+        const paginatedList = filteredAndSortedList.slice(
+          (validPage - 1) * LIST_PAGE_SIZE,
+          validPage * LIST_PAGE_SIZE
+        );
+
+        return (
+          <div className="flex flex-col w-full h-[84vh] py-4">
+            <div className="flex justify-between items-center mb-3">
+              <h2 className="text-lg font-black text-gray-800">
+                字庫管理 <span className="text-sm font-semibold text-gray-400">({filteredAndSortedList.length})</span>
+              </h2>
+              <button
+                onClick={() => setView('stats')}
+                className="px-3.5 py-1.5 bg-indigo-600 text-white font-bold rounded-xl text-xs shadow cursor-pointer"
+              >
+                返回統計
+              </button>
+            </div>
+
+            {/* 新增單字 + 檔案追加 */}
+            <div className="bg-white p-3 rounded-2xl shadow-sm border border-gray-100 mb-3 flex gap-2 items-center">
+              <input
+                type="text"
+                placeholder="手動新增單字或片語..."
+                value={newWordInput}
+                onChange={(e) => setNewWordInput(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') handleAddWordFromList(); }}
+                className="flex-1 p-2.5 text-xs border border-gray-200 rounded-xl outline-none focus:border-indigo-400 font-semibold text-indigo-950"
+              />
+              <button
+                onClick={handleAddWordFromList}
+                className="px-3 py-2.5 bg-indigo-600 text-white font-bold rounded-xl text-xs shadow cursor-pointer whitespace-nowrap"
+              >
+                ➕ 新增
+              </button>
+              <input
+                type="file"
+                ref={appendFileInputRef}
+                onChange={(e) => handleFileUpload(e, true)}
+                accept=".txt,.csv,.pdf,image/*"
+                className="hidden"
+              />
+              <button
+                onClick={() => appendFileInputRef.current && appendFileInputRef.current.click()}
+                disabled={isParsing}
+                className="px-3 py-2.5 bg-emerald-600 text-white font-bold rounded-xl text-xs shadow cursor-pointer whitespace-nowrap disabled:opacity-50"
+              >
+                {isParsing ? '處理中...' : '📄 檔案追加'}
+              </button>
+            </div>
+
+            {/* 搜尋、篩選、排序 */}
+            <div className="bg-white p-3 rounded-2xl shadow-sm border border-gray-100 mb-3 flex flex-col gap-2">
+              <input
+                type="text"
+                placeholder="搜尋詞彙、自訂翻譯或備註..."
+                value={searchQuery}
+                onChange={(e) => { setSearchQuery(e.target.value); setListPage(1); }}
+                className="w-full p-2.5 text-xs border border-gray-200 rounded-xl outline-none focus:border-indigo-400"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={listFilter}
+                  onChange={(e) => { setListFilter(e.target.value); setListPage(1); }}
+                  className="w-full p-2 text-xs border border-gray-200 rounded-xl outline-none bg-slate-50 font-semibold text-gray-700 cursor-pointer"
+                >
+                  <option value="all">全部狀態</option>
+                  <option value="unmastered">未學與需複習</option>
+                  <option value="new">只看未學</option>
+                  <option value="review">只看需複習</option>
+                  <option value="known">只看已掌握</option>
+                  <option value="has_note">有個人筆記</option>
+                </select>
+                <select
+                  value={sortBy}
+                  onChange={(e) => { setSortBy(e.target.value); setListPage(1); }}
+                  className="w-full p-2 text-xs border border-indigo-200 rounded-xl outline-none bg-indigo-50/70 font-semibold text-indigo-900 cursor-pointer"
+                >
+                  <option value="default">📄 匯入順序</option>
+                  <option value="freq">🌍 現實世界高頻</option>
+                  <option value="alpha">🔤 字母 A-Z</option>
+                </select>
+              </div>
+            </div>
+
+            {/* 詞彙列表 */}
+            <div className="flex-grow overflow-y-auto bg-white rounded-2xl shadow-sm border border-gray-100 p-2 mb-3 no-scrollbar">
+              {paginatedList.length === 0 ? (
+                <div className="text-center py-12 text-xs text-gray-400">找不到符合條件的詞彙</div>
+              ) : (
+                <div className="divide-y divide-gray-100">
+                  {paginatedList.map(item => {
+                    const isPhrase = item.word.includes(' ');
+                    const score = getRealWorldScore(item.word);
+                    return (
+                      <div
+                        key={item.word}
+                        className="py-2.5 px-3 flex items-center justify-between hover:bg-indigo-50/60 transition rounded-xl text-sm"
+                      >
+                        <div
+                          className="flex flex-col flex-1 min-w-0 pr-2 cursor-pointer"
+                          onClick={() => openWordDetail(item)}
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-bold text-gray-900 truncate text-base">{item.word}</span>
+                            {isPhrase && (
+                              <span className="text-[10px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold shrink-0">
+                                片語
+                              </span>
+                            )}
+                            {!isPhrase && score >= 50 && (
+                              <span className="text-[10px] bg-rose-50 text-rose-600 px-1.5 py-0.5 rounded font-bold shrink-0">
+                                {score}分
+                              </span>
+                            )}
+                          </div>
+                          {item.customTrans && (
+                            <span className="text-[11px] text-indigo-600 truncate mt-0.5">{item.customTrans}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <select
+                            value={item.status}
+                            onChange={(e) => changeWordStatus(item.word, e.target.value)}
+                            className={`text-[11px] px-2 py-1 rounded-lg font-bold outline-none border cursor-pointer ${
+                              item.status === 'known'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : item.status === 'review'
+                                ? 'bg-orange-50 text-orange-700 border-orange-200'
+                                : 'bg-gray-100 text-gray-600 border-gray-200'
+                            }`}
+                          >
+                            <option value="new">未學</option>
+                            <option value="review">需複習</option>
+                            <option value="known">已掌握</option>
+                          </select>
+                          <button
+                            onClick={() => setWordToDelete(item.word)}
+                            className="p-1.5 text-gray-400 hover:text-red-500 cursor-pointer"
+                            aria-label="刪除單字"
+                          >
+                            🗑️
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* 分頁控制列 */}
+            <div className="bg-white px-3.5 py-2.5 rounded-2xl flex items-center justify-between text-xs border border-gray-200 shadow-xs">
+              <div className="flex items-center gap-2 text-gray-500 font-semibold">
+                <span>頁數：</span>
+                <input
+                  type="number"
+                  min="1"
+                  max={totalPages}
+                  value={validPage}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value, 10);
+                    if (!isNaN(val)) setListPage(Math.max(1, Math.min(totalPages, val)));
+                  }}
+                  className="w-14 text-center p-1 bg-slate-50 border border-gray-300 rounded-lg font-bold text-indigo-600 outline-none"
+                />
+                <span>/ {totalPages}</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => setListPage(p => Math.max(1, p - 1))}
+                  disabled={validPage === 1}
+                  className="px-3 py-1.5 rounded-lg bg-slate-50 border border-gray-200 font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  ◀
+                </button>
+                <button
+                  onClick={() => setListPage(p => Math.min(totalPages, p + 1))}
+                  disabled={validPage === totalPages}
+                  className="px-3 py-1.5 rounded-lg bg-slate-50 border border-gray-200 font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  ▶
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      };
+
+      // ==================== 主畫面與彈窗 ====================
+      return (
+        <div className="min-h-screen bg-slate-50 pb-16">
+          <header className="bg-white/95 backdrop-blur border-b border-gray-100 sticky top-0 z-20">
+            <div className="max-w-md mx-auto px-4 h-14 flex items-center justify-between">
+              <h1
+                className="font-black text-sm text-indigo-600 cursor-pointer select-none"
+                onClick={() => setView(words.length > 0 ? 'stats' : 'import')}
+              >
+                ✨ DSE 5000+ 單字神器
+              </h1>
+              {words.length > 0 && (
+                <button
+                  onClick={() => setView(view === 'list' ? 'stats' : 'list')}
+                  className="px-3 py-1.5 bg-indigo-50 text-indigo-700 font-bold rounded-xl text-xs cursor-pointer"
+                >
+                  {view === 'list' ? '📊 總覽' : '📋 管理'}
+                </button>
+              )}
+            </div>
+          </header>
+
           <main className="max-w-md mx-auto px-4">
             {view === 'import' && renderImport()}
-            {view === 'study' && renderStudy()}
             {view === 'stats' && renderStats()}
+            {view === 'study' && renderStudy()}
             {view === 'list' && renderList()}
           </main>
 
-          {/* 輕量提示氣泡 */}
+          {/* 輕量非阻斷提示氣泡 */}
           {toastMsg && (
-            <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-gray-900/90 text-white text-xs font-bold px-4 py-2.5 rounded-full shadow-lg whitespace-nowrap">
+            <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-gray-900/95 text-white text-xs font-bold px-4 py-2.5 rounded-full shadow-xl max-w-[90vw] text-center">
               {toastMsg}
             </div>
           )}
 
+          {/* 回合完成祝賀彈窗 */}
+          {showSessionCompleteModal && (
+            <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+              <div className="bg-white rounded-3xl p-6 w-full max-w-xs shadow-2xl text-center">
+                <div className="text-5xl mb-3">🎉</div>
+                <h3 className="text-lg font-black text-gray-900 mb-1">本回合完成！</h3>
+                <p className="text-xs text-gray-500 mb-5">你剛完成了 {sessionList.length} 個現實高頻詞彙的溫習，繼續保持！</p>
+                <div className="flex flex-col gap-2">
+                  <button
+                    onClick={() => { setShowSessionCompleteModal(false); startStudySession(); }}
+                    className="w-full py-3 bg-indigo-600 text-white font-bold rounded-xl text-xs shadow cursor-pointer"
+                  >
+                    🚀 再來一回合 (20 字)
+                  </button>
+                  <button
+                    onClick={() => { setShowSessionCompleteModal(false); setView('stats'); }}
+                    className="w-full py-2.5 bg-gray-100 text-gray-700 font-bold rounded-xl text-xs cursor-pointer"
+                  >
+                    返回學習總覽
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 單字詳情與筆記彈窗 */}
           {activeDetailWord && (
             <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-              <div className="bg-white rounded-3xl p-6 w-full max-w-sm shadow-2xl flex flex-col max-h-[85vh]">
-                <div className="flex justify-between items-start border-b pb-3 mb-3">
-                  <div>
-                    <h3 className="text-2xl font-black text-gray-900 leading-tight">{activeDetailWord.word}</h3>
-                    {detailDef?.phonetic && <span className="text-xs font-mono text-gray-500 block mt-1">{detailDef.phonetic}</span>}
+              <div className="bg-white rounded-3xl p-5 w-full max-w-sm shadow-2xl flex flex-col max-h-[85vh]">
+                <div className="flex justify-between items-start border-b border-gray-100 pb-3 mb-3">
+                  <div className="pr-2">
+                    <h3 className="text-xl font-black text-gray-900 leading-tight break-words">
+                      {activeDetailWord.word}
+                    </h3>
+                    {detailDef && detailDef.phonetic && (
+                      <span className="text-xs font-mono text-gray-500 block mt-1">{detailDef.phonetic}</span>
+                    )}
                   </div>
-                  <div className="flex gap-1.5 items-center">
-                    <button onClick={(e) => speakWord(activeDetailWord.word, 'UK', e)} className="px-2 py-1 bg-indigo-50 text-indigo-700 rounded text-xs font-bold cursor-pointer">🇬🇧</button>
-                    <button onClick={(e) => speakWord(activeDetailWord.word, 'US', e)} className="px-2 py-1 bg-indigo-50 text-indigo-700 rounded text-xs font-bold cursor-pointer">🇺🇸</button>
-                    <button onClick={() => setActiveDetailWord(null)} className="text-gray-400 p-1 cursor-pointer text-lg">✖</button>
+                  <div className="flex gap-1.5 items-center shrink-0">
+                    <button onClick={(e) => speakWord(activeDetailWord.word, 'UK', e)} className="px-2 py-1 bg-indigo-50 text-indigo-700 rounded-lg text-xs font-bold cursor-pointer">🇬🇧</button>
+                    <button onClick={(e) => speakWord(activeDetailWord.word, 'US', e)} className="px-2 py-1 bg-indigo-50 text-indigo-700 rounded-lg text-xs font-bold cursor-pointer">🇺🇸</button>
+                    <button onClick={() => setActiveDetailWord(null)} className="text-gray-400 hover:text-gray-600 p-1 cursor-pointer text-lg">✖</button>
                   </div>
                 </div>
-                <div className="flex-grow overflow-y-auto text-xs mb-3 space-y-4">
-                  {isLoadingDetailDef && !detailDef ? <div className="text-center text-gray-400 py-3">載入字典解釋中...</div> : (
-                    <div className="bg-slate-50 p-3 rounded-lg border border-gray-200">
-                      <div className="mb-3">
-                        <span className="text-[10px] text-indigo-400 font-bold mb-1 uppercase block">繁體中文解釋</span>
+
+                <div className="flex-grow overflow-y-auto text-xs mb-3 space-y-3 pr-1">
+                  {isLoadingDetailDef && !detailDef ? (
+                    <div className="text-center text-gray-400 py-6">載入雙語字典解釋中...</div>
+                  ) : (
+                    <div className="bg-slate-50 p-3.5 rounded-2xl border border-gray-200 space-y-3">
+                      <div>
+                        <span className="text-[10px] text-indigo-500 font-extrabold mb-1 uppercase block">繁體中文解釋</span>
                         {renderRichChinese(detailDef)}
                       </div>
                       <div className="border-t border-gray-200 pt-3">
-                        <span className="text-[10px] text-gray-400 font-bold mb-1 uppercase block">English Definition</span>
+                        <span className="text-[10px] text-gray-500 font-extrabold mb-1 uppercase block">English Definition</span>
                         {renderRichEnglish(detailDef, activeDetailWord.word.includes(' '))}
                       </div>
                     </div>
                   )}
 
-                  <div className="bg-indigo-50/50 p-3 rounded-lg border border-indigo-100">
-                    <div className="text-[10px] text-indigo-400 font-bold mb-1">自訂或修改中文意思</div>
-                    <input type="text" value={detailCustomTrans} onChange={(e) => setDetailCustomTrans(e.target.value)} placeholder="如有需要可在此輸入自訂意思..." className="w-full p-2 text-xs font-bold text-indigo-900 bg-white border rounded-lg outline-none" />
+                  <div className="bg-indigo-50/50 p-3 rounded-2xl border border-indigo-100">
+                    <div className="text-[10px] text-indigo-500 font-bold mb-1">自訂或修改中文意思</div>
+                    <input
+                      type="text"
+                      value={detailCustomTrans}
+                      onChange={(e) => setDetailCustomTrans(e.target.value)}
+                      placeholder="如有需要可在此輸入自訂意思..."
+                      className="w-full p-2 text-xs font-bold text-indigo-950 bg-white border border-gray-200 rounded-xl outline-none"
+                    />
                   </div>
-                  <textarea value={detailNoteInput} onChange={(e) => setDetailNoteInput(e.target.value)} placeholder="撰寫個人筆記或例句..." className="w-full text-xs p-2.5 bg-amber-50/50 border rounded-xl resize-none h-16 outline-none" />
+
+                  <div>
+                    <div className="text-[10px] text-amber-600 font-bold mb-1">個人筆記或例句</div>
+                    <textarea
+                      value={detailNoteInput}
+                      onChange={(e) => setDetailNoteInput(e.target.value)}
+                      placeholder="撰寫個人筆記或例句..."
+                      className="w-full text-xs p-2.5 bg-amber-50/50 border border-amber-200 rounded-xl resize-none h-20 outline-none"
+                    />
+                  </div>
                 </div>
-                <button onClick={saveWordDetail} className="w-full py-2.5 bg-indigo-600 text-white font-bold rounded-xl text-xs cursor-pointer shadow">💾 儲存修改</button>
+
+                <button
+                  onClick={saveWordDetail}
+                  className="w-full py-3 bg-indigo-600 text-white font-bold rounded-xl text-xs cursor-pointer shadow"
+                >
+                  💾 儲存修改
+                </button>
               </div>
             </div>
           )}
 
+          {/* 清空確認彈窗 */}
           {showClearConfirmModal && (
             <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
               <div className="bg-white rounded-3xl p-6 w-full max-w-xs shadow-2xl">
                 <h3 className="text-lg font-black text-gray-900 text-center mb-2">確定要清空單字清單？</h3>
-                <p className="text-xs text-gray-500 text-center mb-6">離線翻譯快取將會被完美保留，重新上傳後可秒速載入！</p>
-                <div className="flex gap-2">
-                  <button onClick={() => setShowClearConfirmModal(false)} className="flex-1 py-2.5 bg-gray-100 text-gray-700 font-bold rounded-xl text-xs cursor-pointer">取消</button>
-                  <button onClick={executeClearAll} className="flex-1 py-2.5 bg-red-500 text-white font-bold rounded-xl text-xs cursor-pointer">確定清空</button>
+                <p className="text-xs text-gray-500 text-center mb-6 leading-relaxed">
+                  已下載的離線雙語翻譯快取會被完美保留，重新上傳檔案後即可秒速載入！
+                </p>
+                <div className="flex gap-2.5">
+                  <button
+                    onClick={() => setShowClearConfirmModal(false)}
+                    className="flex-1 py-2.5 bg-gray-100 text-gray-700 font-bold rounded-xl text-xs cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    onClick={executeClearAll}
+                    className="flex-1 py-2.5 bg-red-500 text-white font-bold rounded-xl text-xs cursor-pointer"
+                  >
+                    確定清空
+                  </button>
                 </div>
               </div>
             </div>
           )}
 
+          {/* 刪除單字確認彈窗 */}
           {wordToDelete && (
             <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-              <div className="bg-white rounded-2xl p-6 w-full max-w-xs shadow-xl">
-                <h3 className="text-lg font-bold text-gray-900 mb-2">確認刪除</h3>
-                <p className="text-sm text-gray-500 mb-6">確定要刪除 <span className="font-bold text-red-500">"{wordToDelete}"</span> 嗎？</p>
-                <div className="flex justify-end gap-3">
-                  <button onClick={() => setWordToDelete(null)} className="px-4 py-2 text-sm font-bold text-gray-600 bg-gray-100 rounded-lg cursor-pointer">取消</button>
-                  <button onClick={confirmDelete} className="px-4 py-2 text-sm font-bold text-white bg-red-500 rounded-lg cursor-pointer">確認刪除</button>
+              <div className="bg-white rounded-3xl p-6 w-full max-w-xs shadow-2xl">
+                <h3 className="text-lg font-black text-gray-900 mb-2">確認刪除</h3>
+                <p className="text-xs text-gray-500 mb-6">
+                  確定要刪除 <span className="font-bold text-red-500">"{wordToDelete}"</span> 嗎？
+                </p>
+                <div className="flex justify-end gap-2.5">
+                  <button
+                    onClick={() => setWordToDelete(null)}
+                    className="px-4 py-2 text-xs font-bold text-gray-600 bg-gray-100 rounded-xl cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    onClick={confirmDelete}
+                    className="px-4 py-2 text-xs font-bold text-white bg-red-500 rounded-xl cursor-pointer"
+                  >
+                    確認刪除
+                  </button>
                 </div>
               </div>
             </div>
@@ -467,7 +2082,11 @@
       );
     }
 
-    ReactDOM.createRoot(document.getElementById('root')).render(<ErrorBoundary><App/></ErrorBoundary>);
+    ReactDOM.createRoot(document.getElementById('root')).render(
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
+    );
   </script>
 </body>
 </html>
